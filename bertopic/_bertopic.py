@@ -305,7 +305,7 @@ class BERTopic:
 
     @property
     def hierarchy_(self) -> IntoDataFrame | None:
-        """Get the TopicHierarchy object that contains all hierarchical topic information."""
+        """The dataframe of the hierarchy that `hierarchical_topics` created last."""
         return self._hierarchy.to_dataframe() if self._hierarchy is not None else None
 
     @property
@@ -668,7 +668,7 @@ class BERTopic:
                 "Predicting topic assignments through cosine similarity of topic and document embeddings."
             )
             sim_matrix = cosine_similarity(corpus.embeddings, np.array(self.topic_embeddings_))
-            predictions = np.argmax(sim_matrix, axis=1) - self._outliers
+            predictions = np.array(self._topics.topic_ids())[np.argmax(sim_matrix, axis=1)]
 
             if self.calculate_probabilities:
                 probabilities = sim_matrix

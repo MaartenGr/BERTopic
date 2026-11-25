@@ -140,6 +140,21 @@ def base_topic_model(documents, document_embeddings, embedding_model):
 
 
 @pytest.fixture(scope="session")
+def gap_topic_models(base_topic_model, documents, document_embeddings):
+    """The base model with topic 1 merged into topic 0, so that its topic IDs skip 1, and the same topics
+    numbered without the gap, where topic 2 is topic 1, topic 3 is topic 2, and so on.
+    """
+    gap = copy.deepcopy(base_topic_model)
+    topics = [0 if topic == 1 else topic for topic in gap.topics_]
+    gap.update_topics(documents, topics=topics, embeddings=document_embeddings)
+
+    no_gap = copy.deepcopy(gap)
+    topics = [topic - 1 if topic > 1 else topic for topic in gap.topics_]
+    no_gap.update_topics(documents, topics=topics, embeddings=document_embeddings)
+    return gap, no_gap
+
+
+@pytest.fixture(scope="session")
 def zeroshot_topic_model(documents, document_embeddings, embedding_model):
     zeroshot_topic_list = ["religion", "cars", "electronics"]
     model = BERTopic(

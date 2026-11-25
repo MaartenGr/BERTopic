@@ -9,6 +9,7 @@ copy of a fitted model and calls `Topics.check()` after every step.
 import copy
 import tempfile
 
+import numpy as np
 import pytest
 from sklearn.metrics.pairwise import cosine_similarity
 
@@ -74,7 +75,29 @@ def leave_a_gap(topic_model, documents, embeddings):
 def save_and_load(topic_model, documents, embeddings):
     with tempfile.TemporaryDirectory() as directory:
         topic_model.save(directory, serialization="safetensors", save_ctfidf=True, save_embedding_model=False)
-        return BERTopic.load(directory)
+        topic_model = BERTopic.load(directory)
+
+    # Without its cluster model, a loaded model predicts by similarity, so each topic's embedding finds its topic
+    topic_ids = topic_model._topics.topic_ids()
+    topic_embeddings = np.array([topic_model._topics[topic_id].embedding for topic_id in topic_ids])
+    predictions, _ = topic_model.transform([""] * len(topic_ids), topic_embeddings)
+    assert list(predictions) == topic_ids
+    return topic_model
+
+
+def build_a_hierarchy(topic_model, documents, embeddings):
+    hierarchy = topic_model.hierarchical_topics(documents)
+
+    # Every topic is a leaf of the tree under its own ID and name, and the root holds them all
+    topic_ids = topic_model._topics.topic_ids(outliers=False)
+    leaves = {}
+    for row in hierarchy.to_dict("records"):
+        for side in ["Left", "Right"]:
+            if int(row[f"Child_{side}_ID"]) in topic_ids:
+                leaves[int(row[f"Child_{side}_ID"])] = row[f"Child_{side}_Name"]
+    assert leaves == {topic_id: topic_model._topics[topic_id].label for topic_id in topic_ids}
+    assert sorted(hierarchy["Topics"][0]) == topic_ids
+    return topic_model
 
 
 def merge_with_a_copy(topic_model, documents, embeddings):
@@ -109,20 +132,13 @@ def merge_with_a_copy(topic_model, documents, embeddings):
             "base_topic_model",
             [leave_a_gap, reduce_outliers],
             id="gap, then reduce outliers",
-            marks=pytest.mark.xfail(
-                strict=True, raises=AssertionError, reason="reduce_outliers reads a column as a topic ID"
-            ),
         ),
         pytest.param(
             "base_topic_model",
             [leave_a_gap, save_and_load],
             id="gap, then save and load",
-            marks=pytest.mark.xfail(
-                strict=True,
-                raises=AssertionError,
-                reason="transform by similarity reads a column as a topic ID",
-            ),
         ),
+        pytest.param("base_topic_model", [leave_a_gap, build_a_hierarchy], id="gap, then build a hierarchy"),
         pytest.param(
             "kmeans_pca_topic_model",
             [save_and_load, merge_two_topics, reduce_to_ten_topics],

@@ -75,6 +75,7 @@ def topics_per_class(
     check_vectorizer_is_fitted(topic_model)
     corpus = Corpus(documents=docs, topics=topic_model._topics.predictions, classes=classes)
     global_c_tf_idf = normalize(topic_model.c_tf_idf_, axis=1, norm="l1", copy=False)
+    global_rows = {topic_id: index for index, topic_id in enumerate(topic_model._topics.topic_ids())}
 
     # For each unique class, create topic representations
     topics_dict: dict[str | int, Topics] = {}
@@ -88,7 +89,7 @@ def topics_per_class(
         # Fine-tune the class c-TF-IDF representation based on the global c-TF-IDF representation
         # by simply taking the average of the two
         if global_tuning:
-            topic_indices = np.array(list(documents_per_topic.keys())) + topic_model._outliers
+            topic_indices = [global_rows[topic_id] for topic_id in documents_per_topic]
             c_tf_idf = normalize(c_tf_idf, axis=1, norm="l1", copy=False)
             c_tf_idf = (global_c_tf_idf[topic_indices] + c_tf_idf) / 2.0
 

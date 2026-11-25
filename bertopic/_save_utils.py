@@ -401,7 +401,7 @@ def generate_readme(model, repo_id: str):
         model.custom_labels_ if model.custom_labels_ else [model.topic_labels_[topic] for topic in topics]
     )
     topics = [
-        f"| {topic} | {topic_keywords[index]} | {topic_freq[topic]} | {topic_labels[index]} | \n"
+        f"| {topic} | {topic_keywords[index]} | {topic_freq[index]} | {topic_labels[index]} | \n"
         for index, topic in enumerate(topics)
     ]
     topics = topic_table_head + "".join(topics)

@@ -10,7 +10,6 @@ from narwhals.stable.v2.typing import IntoDataFrame
 from bertopic._config import get_output
 from bertopic._corpus import Modality
 from scipy.sparse import csr_matrix, vstack
-from scipy.cluster.hierarchy import fcluster
 import numpy as np
 from collections import Counter, defaultdict
 
@@ -1036,7 +1035,8 @@ class Topics:
 class TopicHierarchy:
     """Binary tree of topics from hierarchical clustering.
 
-    Node IDs follow scipy's linkage convention. Example with 5 leaf topics:
+    Leaves keep their topic IDs, and merged nodes are numbered after the largest of them. Without gaps
+    in the topic IDs, this is scipy's linkage convention. Example with 5 leaf topics:
 
     ```
     Leaf IDs:   0   1   2   3   4      (IDs 0 to n_leaves-1)
@@ -1056,133 +1056,17 @@ class TopicHierarchy:
     Merge 3:             8             (root = ID 2*n_leaves-2 = 8)
     ```
 
-    The outlier topic (-1) is stored separately and is not part of the tree.
+    The outlier topic (-1) is not part of the tree.
 
     Attributes:
         nodes: A dictionary mapping node IDs to Topic instances.
         linkage_matrix: The scipy linkage matrix used to create the hierarchy.
         n_leaves: The number of leaf topics (excluding the outlier topic).
-        outlier_topic: The outlier topic (if any). Not part of the hierarchy tree.
-        predictions: Row-to-leaf-topic assignments from the fit this hierarchy was built on.
-        probabilities: Row-to-leaf-topic probabilities from that same fit.
     """
 
-    # Hierarchy structure
     nodes: dict[int, Topic] = field(default_factory=dict)
     linkage_matrix: np.ndarray = field(default_factory=lambda: np.array([]))
     n_leaves: int = 0
-
-    # The outlier topic is not part of the hierarchy
-    outlier_topic: Topic | None = None
-
-    # Original values from fitting
-    predictions: list[int] = field(default_factory=list)
-    probabilities: np.ndarray | None = None
-
-    @property
-    def root(self) -> Topic:
-        """Root node (everything merged into one) excluding the outlier Topic."""
-        root_id = 2 * self.n_leaves - 2
-        return self.nodes[root_id]
-
-    @property
-    def leaves(self) -> list[Topic]:
-        """Leaf topics (most granular level) excluding the outlier Topic."""
-        return [self.nodes[i] for i in range(self.n_leaves)]
-
-    def get_topics(self, nr_topics: int) -> Topics:
-        """Cut the hierarchy to get a Topics object with `nr_topics`.
-
-        Arguments:
-            nr_topics: Desired number of topics (excluding the outlier topic).
-
-        Returns:
-            A Topics object at this granularity.
-        """
-        nr_topics = min(nr_topics, self.n_leaves)
-
-        if nr_topics >= self.n_leaves:
-            selected_ids = list(range(self.n_leaves))
-        else:
-            # fcluster assigns each leaf to a cluster (1-indexed)
-            clusters = fcluster(self.linkage_matrix, t=nr_topics, criterion="maxclust")
-
-            # Group leaves by cluster assignment
-            cluster_to_leaves: dict[int, list[int]] = {}
-            for leaf_id, cluster in enumerate(clusters):
-                cluster_to_leaves.setdefault(cluster, []).append(leaf_id)
-
-            # For each cluster, find the appropriate node
-            selected_ids = []
-            for leaf_ids in cluster_to_leaves.values():
-                if len(leaf_ids) == 1:
-                    selected_ids.append(leaf_ids[0])
-                else:
-                    lca = self._find_lowest_common_ancestor(leaf_ids)
-                    selected_ids.append(lca)
-
-        return self._build_topics(selected_ids)
-
-    def _find_lowest_common_ancestor(self, leaf_ids: list[int]) -> int:
-        """Find the lowest common ancestor of a set of leaves."""
-        # Get all ancestors of first leaf
-        ancestors = set()
-        node_id = leaf_ids[0]
-        while node_id is not None:
-            ancestors.add(node_id)
-            node_id = self.nodes[node_id].parent_id
-
-        # Intersect with ancestors of other leaves
-        for leaf_id in leaf_ids[1:]:
-            leaf_ancestors = set()
-            node_id = leaf_id
-            while node_id is not None:
-                leaf_ancestors.add(node_id)
-                node_id = self.nodes[node_id].parent_id
-            ancestors &= leaf_ancestors
-
-        # lowest common ancestor is the ancestor with highest ID (most recent merge)
-        return max(ancestors)
-
-    def _build_topics(self, selected_ids: list[int]) -> Topics:
-        """Build a Topics object selected IDs."""
-        # Sort selected topics by document count (descending)
-        selected_topics = [self.nodes[id] for id in selected_ids]
-        selected_topics.sort(key=lambda t: t.nr_documents, reverse=True)
-
-        # Build mapping: original_leaf_id -> new_topic_id
-        old_to_new = {-1: -1}
-        for new_id, topic in enumerate(selected_topics):
-            for leaf_id in topic.leaf_topic_ids:
-                old_to_new[leaf_id] = new_id
-
-        # Create Topics, moving the rows onto the topic IDs at this level of the tree
-        topics = Topics()
-        topics.predictions = list(self.predictions)
-        topics.probabilities = self.probabilities.copy() if self.probabilities is not None else None
-        topics._apply_to_rows(old_to_new, sorted(old_to_new))
-        topics.mapping.apply(old_to_new)
-
-        # Add outlier topic
-        if self.outlier_topic is not None:
-            topics.topics[-1] = self._create_topic_copy(self.outlier_topic, -1)
-
-        # Add selected topics with new IDs
-        for new_id, topic in enumerate(selected_topics):
-            topics.topics[new_id] = self._create_topic_copy(topic, new_id)
-
-        topics.add_action(TopicAction.HIERARCHICAL)
-        return topics
-
-    def _create_topic_copy(self, topic: Topic, new_id: int) -> Topic:
-        """Create a copy of a topic with a new ID (without hierarchy fields)."""
-        copied = topic.copy(new_id=new_id)
-        # Clear hierarchy fields
-        copied.parent_id = None
-        copied.child_ids = None
-        copied.merge_distance = None
-        copied.leaf_topic_ids = []
-        return copied
 
     def to_dataframe(self) -> IntoDataFrame:
         """Convert hierarchy to a dataframe."""
@@ -1214,8 +1098,6 @@ class TopicHierarchy:
             "nodes": {str(nid): node.to_dict(full=True) for nid, node in self.nodes.items()},
             "linkage_matrix": self.linkage_matrix.tolist() if self.linkage_matrix.size > 0 else [],
             "n_leaves": self.n_leaves,
-            "outlier_topic": self.outlier_topic.to_dict(full=True) if self.outlier_topic else None,
-            "predictions": list(self.predictions),
         }
 
     @classmethod
@@ -1225,8 +1107,4 @@ class TopicHierarchy:
         hierarchy.nodes = {int(nid): Topic.from_dict(nd) for nid, nd in data.get("nodes", {}).items()}
         hierarchy.linkage_matrix = np.array(data.get("linkage_matrix", []))
         hierarchy.n_leaves = data.get("n_leaves", 0)
-        hierarchy.outlier_topic = (
-            Topic.from_dict(data["outlier_topic"]) if data.get("outlier_topic") else None
-        )
-        hierarchy.predictions = list(data.get("predictions", []))
         return hierarchy
