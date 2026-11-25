@@ -363,7 +363,8 @@ class BERTopic:
     @property
     def custom_labels_(self) -> list[str] | None:
         """For backwards compatibility. None until `set_topic_labels` is called."""
-        return self._topics.custom_labels
+        labels = self._topics.custom_labels
+        return list(labels.values()) if labels is not None else None
 
     @property
     def representative_docs_(self) -> dict[int, str]:
@@ -1031,11 +1032,6 @@ class BERTopic:
             code: The source code you used when calling either `fit` or `fit_transform`
             topics: A list of topics where each topic is related to a document in `docs`.
                     Use this variable to change or map the topics.
-                    NOTE: Using a custom list of topic assignments may lead to errors if
-                          topic reduction techniques are used afterwards. Make sure that
-                          manually assigning topics is the last step in the pipeline.
-                          Number them without gaps (-1 for outliers, then 0, 1, 2, ...);
-                          to merge topics, use `merge_topics`.
             top_n_words: The number of words per topic to extract. Setting this
                          too high can negatively impact topic embeddings as topics
                          are typically best represented by at most 10 words.
@@ -1098,12 +1094,6 @@ class BERTopic:
         # Determine topic assignments
         topics = self.topics_ if topics is None else topics
         same_topics = set(topics) == set(self._topics.topic_ids())
-        if not same_topics:
-            logger.warning(
-                "Using a custom list of topic assignments may lead to errors if "
-                "topic reduction techniques are used afterwards. Make sure that "
-                "manually assigning topics is the last step in the pipeline."
-            )
 
         # Move documents between topics. Fitted probabilities only describe the documents and topics they
         # were fitted on, so they are kept only while both stay the same

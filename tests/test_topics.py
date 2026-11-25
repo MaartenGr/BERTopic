@@ -688,7 +688,7 @@ def test_the_custom_labels_of_an_old_save_stay_custom():
     topics = migrate_topics_pre_0_17_4(save)
 
     assert [topic.name for topic in topics] == ["-1_the_of", "0_cat_dog"]
-    assert topics.custom_labels == ["-1_the_of", "Pets"]
+    assert topics.custom_labels == {-1: "-1_the_of", 0: "Pets"}
 
 
 def test_a_label_the_keywords_would_not_generate_is_kept():
@@ -890,13 +890,13 @@ def keyword_topics() -> Topics:
 
 
 def test_a_custom_label_leaves_the_names_alone():
-    """`custom_labels_` holds the custom labels and every other topic's name; names stay unchanged."""
+    """Custom labels hold the labels set, and every other topic's name, by topic ID; names stay unchanged."""
     topics = keyword_topics()
     assert topics.custom_labels is None
 
     topics[0].custom_label = "Pets"
 
-    assert topics.custom_labels == ["-1_the_of", "Pets", "1_car_bike"]
+    assert topics.custom_labels == {-1: "-1_the_of", 0: "Pets", 1: "1_car_bike"}
     assert topics.names == {-1: "-1_the_of", 0: "0_cat_dog", 1: "1_car_bike"}
 
 
@@ -914,7 +914,7 @@ def test_a_custom_label_leaves_a_zeroshot_label_alone():
     topics[0].custom_label = "Elections"
 
     assert topics[0].name == "Politics"
-    assert topics.custom_labels == ["Elections"]
+    assert topics.custom_labels == {0: "Elections"}
 
 
 def test_custom_name_is_a_column_once_a_topic_is_labelled():

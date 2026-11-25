@@ -81,7 +81,7 @@ def visualize_topics(
         words = ["_".join([label[0] for label in labels[:4]]) for labels in words]
         words = [label if len(label) < 30 else label[:27] + "..." for label in words]
     elif custom_labels and topic_model.custom_labels_ is not None:
-        words = [topic_model.custom_labels_[topic + topic_model._outliers] for topic in topic_list]
+        words = [topic_model._topics.custom_labels[topic] for topic in topic_list]
     else:
         words = [" | ".join([word[0] for word in topic_model.get_topic(topic)[:5]]) for topic in topic_list]
 

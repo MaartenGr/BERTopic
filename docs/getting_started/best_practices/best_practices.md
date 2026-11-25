@@ -303,8 +303,6 @@ new_topics = topic_model.reduce_outliers(abstracts, topics, strategy="embeddings
     topic_model.update_topics(docs, topics=new_topics)
     ```
 
-    It is important to realize that updating the topics this way may lead to errors if topic reduction or topic merging techniques are used afterwards. The reason for this is that when you assign a -1 document to topic 1 and another -1 document to topic 2, it is unclear how you map the -1 documents. Is it matched to topic 1 or 2.
-
 
 ## **Visualize Topics**
 

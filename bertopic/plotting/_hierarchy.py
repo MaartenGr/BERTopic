@@ -130,6 +130,7 @@ def visualize_hierarchy(
         annotations = _get_annotations(
             topic_model=topic_model,
             hierarchical_topics=hierarchical_topics,
+            topics=topics,
             embeddings=embeddings,
             distance_function=distance_function,
             linkage_function=linkage_function,
@@ -161,10 +162,7 @@ def visualize_hierarchy(
         new_labels = ["_".join([label[0] for label in labels[:4]]) for labels in new_labels]
         new_labels = [label if len(label) < 30 else label[:27] + "..." for label in new_labels]
     elif topic_model.custom_labels_ is not None and custom_labels:
-        new_labels = [
-            topic_model.custom_labels_[topics[int(x)] + topic_model._outliers]
-            for x in fig.layout[axis]["ticktext"]
-        ]
+        new_labels = [topic_model._topics.custom_labels[topics[int(x)]] for x in fig.layout[axis]["ticktext"]]
     else:
         new_labels = [
             [[str(topics[int(x)]), None], *topic_model.get_topic(topics[int(x)])]
@@ -231,6 +229,7 @@ def visualize_hierarchy(
 def _get_annotations(
     topic_model,
     hierarchical_topics: IntoDataFrame,
+    topics: list[int],
     embeddings: csr_matrix,
     linkage_function: Callable[[csr_matrix], np.ndarray],
     distance_function: Callable[[csr_matrix], csr_matrix],
@@ -245,6 +244,7 @@ def _get_annotations(
                              represented by their parents and their children.
                              NOTE: The hierarchical topic names are only visualized
                              if both `topics` and `top_n_topics` are not set.
+        topics: The topics whose rows `embeddings` holds, in the same order
         embeddings: The c-TF-IDF matrix on which to model the hierarchy
         linkage_function: The linkage function to use. Default is:
                           `lambda x: sch.linkage(x, 'ward', optimal_ordering=True)`
@@ -279,9 +279,10 @@ def _get_annotations(
     Z = linkage_function(X)
     P = sch.dendrogram(Z, orientation=orientation, no_plot=True)
 
-    # store topic no.(leaves) corresponding to the x-ticks in dendrogram
+    # Store the topic of each leaf, in the order of the x-ticks in the dendrogram. Leaf `i` is row `i` of the
+    # embeddings, which holds topic `topics[i]`
     x_ticks = np.arange(5, len(P["leaves"]) * 10 + 5, 10)
-    x_topic = dict(zip(P["leaves"], x_ticks))
+    x_topic = dict(zip([topics[leaf] for leaf in P["leaves"]], x_ticks))
 
     topic_vals = dict()
     for key, val in x_topic.items():
@@ -301,7 +302,7 @@ def _get_annotations(
                     next(zip(*topic_model.topic_aspects_[custom_labels][fst_topic[0]]))[:3]
                 )
             elif topic_model.custom_labels_ is not None and custom_labels:
-                fst_name = topic_model.custom_labels_[fst_topic[0] + topic_model._outliers]
+                fst_name = topic_model._topics.custom_labels[fst_topic[0]]
             else:
                 fst_name = "_".join([word for word, _ in topic_model.get_topic(fst_topic[0])][:5])
         else:
@@ -315,7 +316,7 @@ def _get_annotations(
                     next(zip(*topic_model.topic_aspects_[custom_labels][scnd_topic[0]]))[:3]
                 )
             elif topic_model.custom_labels_ is not None and custom_labels:
-                scnd_name = topic_model.custom_labels_[scnd_topic[0] + topic_model._outliers]
+                scnd_name = topic_model._topics.custom_labels[scnd_topic[0]]
             else:
                 scnd_name = "_".join([word for word, _ in topic_model.get_topic(scnd_topic[0])][:5])
         else:

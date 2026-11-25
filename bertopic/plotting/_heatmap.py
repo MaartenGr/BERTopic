@@ -65,10 +65,12 @@ def visualize_heatmap(
     """
     embeddings = select_topic_representation(
         topic_model.c_tf_idf_, topic_model.topic_embeddings_, use_ctfidf
-    )[0][topic_model._outliers :]
+    )[0]
 
-    # Select topics based on top_n and topics args
+    # Select topics based on top_n and topics args, and their rows by topic ID
     topics = select_topics(topic_model, topics, top_n_topics)
+    topic_ids = topic_model._topics.topic_ids()
+    embeddings = embeddings[[topic_ids.index(topic) for topic in topics]]
 
     # Order heatmap by similar clusters of topics
     sorted_topics = topics
@@ -76,7 +78,7 @@ def visualize_heatmap(
         if n_clusters >= len(set(topics)):
             raise ValueError("Make sure to set `n_clusters` lower than the total number of unique topics.")
 
-        distance_matrix = cosine_similarity(embeddings[topics])
+        distance_matrix = cosine_similarity(embeddings)
         Z = linkage(distance_matrix, "ward")
         clusters = fcluster(Z, t=n_clusters, criterion="maxclust")
 
@@ -100,7 +102,7 @@ def visualize_heatmap(
         new_labels = ["_".join([label[0] for label in labels[:4]]) for labels in new_labels]
         new_labels = [label if len(label) < 30 else label[:27] + "..." for label in new_labels]
     elif topic_model.custom_labels_ is not None and custom_labels:
-        new_labels = [topic_model.custom_labels_[topic + topic_model._outliers] for topic in sorted_topics]
+        new_labels = [topic_model._topics.custom_labels[topic] for topic in sorted_topics]
     else:
         new_labels = [[[str(topic), None], *topic_model.get_topic(topic)] for topic in sorted_topics]
         new_labels = ["_".join([label[0] for label in labels[:4]]) for labels in new_labels]

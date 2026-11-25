@@ -548,11 +548,11 @@ class Topics:
         return {topic.id: topic.name for topic in self}
 
     @property
-    def custom_labels(self) -> list[str] | None:
-        """The labels a user set, with every other topic's name, or None while no topic has one."""
+    def custom_labels(self) -> dict[int, str] | None:
+        """The label a user set, or else the name, of every topic by topic ID, or None while no topic has one."""
         if all(topic.custom_label is None for topic in self):
             return None
-        return [topic.custom_label or topic.name for topic in self]
+        return {topic.id: topic.custom_label or topic.name for topic in self}
 
     @property
     def c_tf_idf(self) -> csr_matrix:

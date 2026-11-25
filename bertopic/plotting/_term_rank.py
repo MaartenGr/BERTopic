@@ -84,7 +84,7 @@ def visualize_term_rank(
                     next(zip(*topic_model.topic_aspects_[custom_labels][topic]))[:3]
                 )
             elif topic_model.custom_labels_ is not None and custom_labels:
-                label = topic_model.custom_labels_[topic + topic_model._outliers]
+                label = topic_model._topics.custom_labels[topic]
             else:
                 label = f"<b>Topic {topic}</b>:" + "_".join(
                     [word[0] for word in topic_model.get_topic(topic)]
