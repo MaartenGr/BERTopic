@@ -24,6 +24,12 @@ def labelled(topic_model):
     return topic_model
 
 
+@pytest.fixture(scope="module")
+def labelled_models(gap_topic_models):
+    """Both gap models, labelled once, since every copy holds an embedding model that only a full collection frees."""
+    return [labelled(topic_model) for topic_model in gap_topic_models]
+
+
 def drawn_labels(figure):
     """Every custom label the figure shows, wherever it shows it."""
     return sorted(re.findall(r"Label of (\w+)", json.dumps(figure.to_plotly_json(), default=str)))
@@ -61,9 +67,9 @@ PLOTS = {
 
 
 @pytest.mark.parametrize("plot", PLOTS.values(), ids=PLOTS.keys())
-def test_numbering_does_not_change_a_plot(plot, gap_topic_models, documents, classes, reduced_embeddings):
+def test_numbering_does_not_change_a_plot(plot, labelled_models, documents, classes, reduced_embeddings):
     """With topic 1 left out, a plot shows each topic's custom label as it does when the IDs have no gap."""
-    gap, no_gap = (labelled(topic_model) for topic_model in gap_topic_models)
+    gap, no_gap = labelled_models
     inputs = dict(documents=documents, classes=classes, reduced_embeddings=reduced_embeddings)
 
     # Topics 2, 3 and 4 of the model with the gap are topics 1, 2 and 3 of the other
@@ -74,7 +80,7 @@ def test_numbering_does_not_change_a_plot(plot, gap_topic_models, documents, cla
     assert with_gap == without_gap
 
 
-def test_numbering_does_not_change_the_datamap(monkeypatch, gap_topic_models, documents, reduced_embeddings):
+def test_numbering_does_not_change_the_datamap(monkeypatch, labelled_models, documents, reduced_embeddings):
     """The datamap names each document's topic as it does when the IDs have no gap."""
     names = []
     stand_in = SimpleNamespace(
@@ -83,8 +89,8 @@ def test_numbering_does_not_change_the_datamap(monkeypatch, gap_topic_models, do
     monkeypatch.setattr(datamap, "datamapplot", stand_in, raising=False)
     monkeypatch.setattr(datamap, "HAS_DATAMAPPLOT", True)
 
-    for topic_model in gap_topic_models:
-        labelled(topic_model).visualize_document_datamap(
+    for topic_model in labelled_models:
+        topic_model.visualize_document_datamap(
             documents, reduced_embeddings=reduced_embeddings, custom_labels=True
         )
 

@@ -1,4 +1,5 @@
 import copy
+import gc
 import importlib
 import importlib.util
 import sys
@@ -25,6 +26,13 @@ def cuml_available():
         return importlib.util.find_spec("cuml") is not None
     except ImportError:
         return False
+
+
+@pytest.fixture(autouse=True, scope="module")
+def collect_garbage():
+    """Free what a test file leaves behind, since a copied embedding model is only freed by a full collection."""
+    yield
+    gc.collect()
 
 
 # Every fitted model fixture, for tests that must hold across all pipeline variants
