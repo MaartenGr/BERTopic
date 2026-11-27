@@ -159,7 +159,7 @@ def visualize_documents(
         names = ["_".join([label[0] for label in labels[:4]]) for labels in names]
         names = [label if len(label) < 30 else label[:27] + "..." for label in names]
     elif topic_model.custom_labels_ is not None and custom_labels:
-        names = [topic_model.custom_labels_[topic + topic_model._outliers] for topic in unique_topics]
+        names = [topic_model._topics.custom_labels[topic] for topic in unique_topics]
     else:
         names = [
             f"{topic}_" + "_".join([word for word, value in topic_model.get_topic(topic)][:3])

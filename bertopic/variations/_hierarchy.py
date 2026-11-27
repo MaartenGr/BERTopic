@@ -63,18 +63,18 @@ def hierarchical_topics(
                                   If a string is provided, the representation model with that name will be used.
 
     Returns:
-        hierarchy: A TopicHierarchy containing all topics (leaves and merged)
-                   that can be cut at any level to get a Topics object.
+        hierarchical_topics: A dataframe with one row for each merge of two topics, holding the merged
+                             topic, its two children and the distance at which they were merged.
 
     Examples:
     ```python
     from bertopic import BERTopic
     topic_model = BERTopic()
     topics, probs = topic_model.fit_transform(docs)
-    hierarchy = topic_model.hierarchical_topics(docs)
+    hierarchical_topics = topic_model.hierarchical_topics(docs)
 
-    # Get topics at a specific level
-    topics_at_10 = hierarchy.get_topics(nr_topics=10)
+    # Print the hierarchy as a tree
+    print(topic_model.get_topic_tree(hierarchical_topics))
     ```
 
     A custom linkage function can be used as follows:
@@ -87,7 +87,7 @@ def hierarchical_topics(
 
     # Hierarchical topics
     linkage_function = lambda x: sch.linkage(x, 'ward', optimal_ordering=True)
-    hierarchy = topic_model.hierarchical_topics(docs, linkage_function=linkage_function)
+    hierarchical_topics = topic_model.hierarchical_topics(docs, linkage_function=linkage_function)
     ```
     """
     check_documents_type(docs)
@@ -118,70 +118,50 @@ def hierarchical_topics(
     if len(Z[:, 2]) != len(np.unique(Z[:, 2])):
         Z[:, 2] = get_unique_distances(Z[:, 2])
 
-    # Get leaf topic IDs (excluding outlier)
-    leaf_topic_ids = [tid for tid in sorted(topic_model.topic_sizes_.keys()) if tid != -1]
+    # Leaves keep their topic IDs, and merged topics are numbered after the largest one. Without gaps in
+    # the topic IDs, these are the IDs that scipy gives the rows and merges of the linkage matrix
+    leaf_topic_ids = topic_model._topics.topic_ids(outliers=False)
     n_leaves = len(leaf_topic_ids)
+    first_merged_id = max(leaf_topic_ids) + 1
+    node_ids = leaf_topic_ids + list(range(first_merged_id, first_merged_id + len(Z)))
 
-    # Bag-of-words
+    # Bag-of-words of each leaf topic
     documents_per_topic = Corpus(
         documents=docs, topics=np.array(topic_model.topics_)
     ).group_documents_by_topic()
     clean_documents = topic_model._preprocess_text([documents_per_topic[tid] for tid in leaf_topic_ids])
     words = topic_model.vectorizer_model.get_feature_names_out()
     bow = topic_model.vectorizer_model.transform(clean_documents)
+    bows = {topic_id: bow[[index]] for index, topic_id in enumerate(leaf_topic_ids)}
 
     # Initialize hierarchy with leaf topics
-    hierarchy = TopicHierarchy(
-        linkage_matrix=Z,
-        n_leaves=n_leaves,
-        predictions=list(topic_model.topics_),
-        probabilities=topic_model.probabilities_,
-    )
-
-    # Add outlier topic if it exists
-    if -1 in topic_model.topic_sizes_:
-        embedding = (
-            topic_model.topic_embeddings_[0] if topic_model.topic_embeddings_ is not None else np.array([])
-        )
-        hierarchy.outlier_topic = Topic(
-            id=-1,
-            representations={"Main": Keywords(data=topic_model.get_topic(-1))},
-            c_tf_idf=topic_model.c_tf_idf_[0] if topic_model._outliers else csr_matrix([]),
-            embedding=embedding,
-            nr_documents=topic_model.topic_sizes_[-1],
-        )
-
-    # Add leaf topics (IDs 0 to n_leaves-1)
+    hierarchy = TopicHierarchy(linkage_matrix=Z, n_leaves=n_leaves)
     for topic_id in leaf_topic_ids:
-        embedding = (
-            topic_model.topic_embeddings_[topic_id + topic_model._outliers]
-            if topic_model.topic_embeddings_ is not None
-            else np.array([])
-        )
+        topic = topic_model._topics[topic_id]
         hierarchy.nodes[topic_id] = Topic(
             id=topic_id,
             representations={"Main": Keywords(data=topic_model.get_topic(topic_id))},
-            c_tf_idf=topic_model.c_tf_idf_[topic_id + topic_model._outliers],
-            embedding=embedding,
-            nr_documents=topic_model.topic_sizes_[topic_id],
+            c_tf_idf=topic.c_tf_idf,
+            embedding=topic.embedding,
+            nr_documents=topic.nr_documents,
             leaf_topic_ids=[topic_id],
         )
 
     # Build merged topics from linkage matrix
     for index in tqdm(range(len(Z)), disable=not topic_model.verbose):
-        left_child_id = int(Z[index][0])
-        right_child_id = int(Z[index][1])
+        left_child_id = node_ids[int(Z[index][0])]
+        right_child_id = node_ids[int(Z[index][1])]
         merge_distance = Z[index][2]
-        new_id = n_leaves + index
+        new_id = node_ids[n_leaves + index]
 
         # Get child topics and merged topic
         left_child = hierarchy.nodes[left_child_id]
         right_child = hierarchy.nodes[right_child_id]
         merged_leaf_ids = left_child.leaf_topic_ids + right_child.leaf_topic_ids
 
-        # Compute c-TF-IDF for merged topic
-        grouped_bow = csr_matrix(bow[merged_leaf_ids].sum(axis=0))
-        c_tf_idf = topic_model.ctfidf_model.transform(grouped_bow)
+        # Compute c-TF-IDF for merged topic from the bag-of-words of its two children
+        bows[new_id] = bows.pop(left_child_id) + bows.pop(right_child_id)
+        c_tf_idf = topic_model.ctfidf_model.transform(bows[new_id])
 
         # Select documents belonging to any of the merged leaf topics
         merged_leaf_set = set(merged_leaf_ids)

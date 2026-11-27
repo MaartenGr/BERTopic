@@ -1,4 +1,5 @@
 import copy
+import gc
 import importlib
 import importlib.util
 import sys
@@ -25,6 +26,13 @@ def cuml_available():
         return importlib.util.find_spec("cuml") is not None
     except ImportError:
         return False
+
+
+@pytest.fixture(autouse=True, scope="module")
+def collect_garbage():
+    """Free what a test file leaves behind, since a copied embedding model is only freed by a full collection."""
+    yield
+    gc.collect()
 
 
 # Every fitted model fixture, for tests that must hold across all pipeline variants
@@ -137,6 +145,21 @@ def base_topic_model(documents, document_embeddings, embedding_model):
     model.hdbscan_model.min_cluster_size = 3
     model.fit(documents, document_embeddings)
     return model
+
+
+@pytest.fixture(scope="session")
+def gap_topic_models(base_topic_model, documents, document_embeddings):
+    """The base model with topic 1 merged into topic 0, so that its topic IDs skip 1, and the same topics
+    numbered without the gap, where topic 2 is topic 1, topic 3 is topic 2, and so on.
+    """
+    gap = copy.deepcopy(base_topic_model)
+    topics = [0 if topic == 1 else topic for topic in gap.topics_]
+    gap.update_topics(documents, topics=topics, embeddings=document_embeddings)
+
+    no_gap = copy.deepcopy(gap)
+    topics = [topic - 1 if topic > 1 else topic for topic in gap.topics_]
+    no_gap.update_topics(documents, topics=topics, embeddings=document_embeddings)
+    return gap, no_gap
 
 
 @pytest.fixture(scope="session")

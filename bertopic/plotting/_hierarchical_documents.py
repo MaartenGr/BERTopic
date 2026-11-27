@@ -243,7 +243,7 @@ def visualize_hierarchical_documents(
                         next(zip(*topic_model.topic_aspects_[custom_labels][topic]))[:3]
                     )
                 elif topic_model.custom_labels_ is not None and custom_labels:
-                    trace_name = topic_model.custom_labels_[topic + topic_model._outliers]
+                    trace_name = topic_model._topics.custom_labels[topic]
                 else:
                     trace_name = f"{topic}_" + "_".join(
                         [word[:20] for word, _ in topic_model.get_topic(topic)][:3]

@@ -83,7 +83,8 @@ def approximate_distribution(
     Returns:
         topic_distributions: A `n` x `m` matrix containing the topic distributions
                                 for all input documents with `n` being the documents
-                                and `m` the topics.
+                                and `m` the topics other than the outlier topic, in the
+                                order of their IDs.
         topic_token_distributions: A list of `t` x `m` arrays with `t` being the
                                     number of tokens for the respective document
                                     and `m` the topics.
