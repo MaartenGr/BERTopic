@@ -916,12 +916,15 @@ class BERTopic:
                     for topic in overlapping_topics
                 ]
 
-                c_tf_idf.tolil()[current_overlap_idx] = (
-                    (
-                        c_tf_idf[current_overlap_idx] + previous_c_tf_idf[previous_overlap_idx]  # noqa: F821
-                    )
-                    / 2.0
-                ).tolil()
+                if current_overlap_idx:
+                    c_tf_idf_lil = c_tf_idf.tolil()
+                    c_tf_idf_lil[current_overlap_idx] = (
+                        (
+                            c_tf_idf[current_overlap_idx] + previous_c_tf_idf[previous_overlap_idx]  # noqa: F821
+                        )
+                        / 2.0
+                    ).tolil()
+                    c_tf_idf = c_tf_idf_lil.tocsr()
 
             # Fine-tune the timestamp c-TF-IDF representation based on the global c-TF-IDF representation
             # by simply taking the average of the two
