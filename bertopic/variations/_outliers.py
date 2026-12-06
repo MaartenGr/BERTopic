@@ -124,11 +124,14 @@ def reduce_outliers(
     if strategy.lower() == "probabilities" and probabilities is None:
         raise ValueError("Make sure to pass in `probabilities` in order to use the probabilities strategy")
 
+    # Every strategy scores the topics other than the outlier topic, one column each, in topic ID order
+    topic_ids = topic_model._topics.topic_ids(outliers=False)
+
     # Reduce outliers by extracting most likely topics through the topic-term probability matrix,
-    # leaving out the outlier column so that a column's index is its topic
+    # leaving out the outlier column
     if strategy.lower() == "probabilities":
         new_topics = [
-            np.argmax(prob) if np.max(prob) >= threshold and topic == -1 else topic
+            topic_ids[np.argmax(prob)] if np.max(prob) >= threshold and topic == -1 else topic
             for topic, prob in zip(topics, np.asarray(probabilities)[:, topic_model._outliers :])
         ]
 
@@ -139,7 +142,7 @@ def reduce_outliers(
         topic_distr, _ = topic_model.approximate_distribution(
             outlier_docs, min_similarity=threshold, **distributions_params
         )
-        outlier_topics = iter([np.argmax(prob) if sum(prob) > 0 else -1 for prob in topic_distr])
+        outlier_topics = iter([topic_ids[np.argmax(prob)] if sum(prob) > 0 else -1 for prob in topic_distr])
         new_topics = [topic if topic != -1 else next(outlier_topics) for topic in topics]
 
     # Reduce outliers by finding the most similar c-TF-IDF representations
@@ -155,7 +158,7 @@ def reduce_outliers(
 
         # Update topics
         similarity[similarity < threshold] = 0
-        outlier_topics = iter([np.argmax(sim) if sum(sim) > 0 else -1 for sim in similarity])
+        outlier_topics = iter([topic_ids[np.argmax(sim)] if sum(sim) > 0 else -1 for sim in similarity])
         new_topics = [topic if topic != -1 else next(outlier_topics) for topic in topics]
 
     # Reduce outliers by finding the most similar topic embeddings
@@ -179,7 +182,7 @@ def reduce_outliers(
 
         # Update topics
         similarity[similarity < threshold] = 0
-        outlier_topics = iter([np.argmax(sim) if sum(sim) > 0 else -1 for sim in similarity])
+        outlier_topics = iter([topic_ids[np.argmax(sim)] if sum(sim) > 0 else -1 for sim in similarity])
         new_topics = [topic if topic != -1 else next(outlier_topics) for topic in topics]
 
     return new_topics

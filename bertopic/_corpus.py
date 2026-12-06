@@ -210,13 +210,13 @@ class Corpus:
         if self.embeddings is None:
             raise ValueError("Embeddings are not available to average by topic.")
 
-        # Group embeddings by topic
+        # Group rows by topic
         grouped = defaultdict(list)
-        for embedding, topic in zip(self.embeddings, self.topics):
-            grouped[topic].append(embedding)
+        for index, topic in enumerate(self.topics):
+            grouped[topic].append(index)
 
-        # Average embeddings per topic
-        averaged = {topic: np.mean(embs, axis=0) for topic, embs in grouped.items()}
+        # Average embeddings per topic, which also works for sparse embeddings
+        averaged = {topic: self.embeddings[indices].mean(axis=0) for topic, indices in grouped.items()}
         averaged_sorted = dict(sorted(averaged.items()))
         return averaged_sorted
 

@@ -73,15 +73,16 @@ def visualize_topics(
 
     # Extract topic words and their frequencies
     topic_list = sorted(topics)
-    frequencies = [topic_model.topic_sizes_[topic] for topic in topic_list]
+    frequencies = [topic_model._topics[topic].nr_documents for topic in topic_list]
+    labels_per_topic = topic_model._topics.custom_labels
     if isinstance(custom_labels, str):
         words = [
-            [[str(topic), None]] + topic_model.topic_aspects_[custom_labels][topic] for topic in topic_list
+            f"{topic}_" + "_".join(topic_model.get_representation(topic, custom_labels).words[:3])
+            for topic in topic_list
         ]
-        words = ["_".join([label[0] for label in labels[:4]]) for labels in words]
         words = [label if len(label) < 30 else label[:27] + "..." for label in words]
-    elif custom_labels and topic_model.custom_labels_ is not None:
-        words = [topic_model.custom_labels_[topic + topic_model._outliers] for topic in topic_list]
+    elif custom_labels and labels_per_topic is not None:
+        words = [labels_per_topic[topic] for topic in topic_list]
     else:
         words = [" | ".join([word[0] for word in topic_model.get_topic(topic)[:5]]) for topic in topic_list]
 

@@ -1,8 +1,10 @@
 import copy
 import inspect
+import re
 import numpy as np
 import pytest
 from bertopic import BERTopic
+from bertopic._save_utils import generate_readme
 from bertopic.backend import MultiModalBackend
 from bertopic.cluster import BaseCluster
 from bertopic.dimensionality import BaseDimensionalityReduction
@@ -285,3 +287,11 @@ def test_positional_parameters_keep_their_0_17_places(method):
     parameters = inspect.signature(method, follow_wrapped=False).parameters.values()
     names = [parameter.name for parameter in parameters if parameter.kind == parameter.POSITIONAL_OR_KEYWORD]
     assert names[1 : len(positional) + 1] == positional
+
+
+def test_the_model_card_shows_each_topics_own_size(base_topic_model):
+    """Each row of the topic table on the Hub shows the size of its own topic, the outlier topic's included."""
+    card = generate_readme(base_topic_model, "user/model")
+
+    rows = [row.split("|") for row in card.splitlines() if re.match(r"\| -?\d+ \|", row)]
+    assert {int(row[1]): int(row[3]) for row in rows} == base_topic_model.topic_sizes_

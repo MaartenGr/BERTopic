@@ -151,8 +151,7 @@ def test_get_topic_always_returns_words_with_scores(model, request):
 def test_get_topic_flattens_a_label_representation(base_topic_model):
     """The regression this unit exists for: a label used to come back as a bare string.
 
-    `get_topic` returned `'label_0'`, so `visualize_barchart` raised on `for word, _ in ...`
-    and `_create_topic_vectors` would have embedded individual characters.
+    `get_topic` returned `'label_0'`, so `visualize_barchart` raised on `for word, _ in ...`.
     """
     topic_model = copy.deepcopy(base_topic_model)
     topic_ids = topic_model._topics.topic_ids()

@@ -20,7 +20,8 @@ def visualize_distribution(
 
     Arguments:
         topic_model: A fitted BERTopic instance.
-        probabilities: An array of probability scores
+        probabilities: The probabilities of one document, a row of `probabilities_` or of `transform`'s
+                       probabilities, or a row of `approximate_distribution`'s distributions
         min_probability: The minimum probability score to visualize.
                          All others are ignored.
         custom_labels: If bool, whether to use custom topic labels that were defined using
@@ -58,21 +59,23 @@ def visualize_distribution(
             "probabilities that were supplied. Lower `min_probability` to prevent this error."
         )
 
-    # Get values and topics whose probability equals or exceeds the minimum. Column `j`
-    # holds topic `topic_ids()[j]`, which is not the same number once outliers exist.
-    topic_ids = topic_model._topics.topic_ids()
+    # Get values and topics whose probability equals or exceeds the minimum. Column `j` holds the `j`th topic
+    # by ID: probabilities from `fit_transform` have a column for the outlier topic, and distributions from
+    # `approximate_distribution` do not
+    topic_ids = topic_model._topics.topic_ids(outliers=len(probabilities) == len(topic_model._topics))
     labels_idx = [topic_ids[column] for column in np.argwhere(probabilities >= min_probability).flatten()]
     vals = probabilities[probabilities >= min_probability].tolist()
 
     # Create labels
+    labels_per_topic = topic_model._topics.custom_labels
     if isinstance(custom_labels, str):
         labels = [
-            [[str(topic), None]] + topic_model.topic_aspects_[custom_labels][topic] for topic in labels_idx
+            f"{topic}_" + "_".join(topic_model.get_representation(topic, custom_labels).words[:3])
+            for topic in labels_idx
         ]
-        labels = ["_".join([label[0] for label in l[:4]]) for l in labels]  # noqa: E741
         labels = [label if len(label) < 30 else label[:27] + "..." for label in labels]
-    elif topic_model.custom_labels_ is not None and custom_labels:
-        labels = [topic_model.custom_labels_[topic_ids.index(topic)] for topic in labels_idx]
+    elif custom_labels and labels_per_topic is not None:
+        labels = [labels_per_topic[topic] for topic in labels_idx]
     else:
         labels = []
         for idx in labels_idx:
