@@ -397,9 +397,8 @@ def generate_readme(model, repo_id: str):
     # Topic information
     topic_keywords = [" - ".join(next(zip(*model.get_topic(topic)))[:5]) for topic in topics]
     topic_freq = [model.get_topic_freq(topic) for topic in topics]
-    topic_labels = (
-        model.custom_labels_ if model.custom_labels_ else [model.topic_labels_[topic] for topic in topics]
-    )
+    names = model.topic_labels_
+    topic_labels = model.custom_labels_ or [names[topic] for topic in topics]
     topics = [
         f"| {topic} | {topic_keywords[index]} | {topic_freq[index]} | {topic_labels[index]} | \n"
         for index, topic in enumerate(topics)

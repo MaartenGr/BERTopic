@@ -148,6 +148,7 @@ def hierarchical_topics(
         )
 
     # Build merged topics from linkage matrix
+    topics_array = np.array(topic_model.topics_)
     for index in tqdm(range(len(Z)), disable=not topic_model.verbose):
         left_child_id = node_ids[int(Z[index][0])]
         right_child_id = node_ids[int(Z[index][1])]
@@ -165,7 +166,6 @@ def hierarchical_topics(
 
         # Select documents belonging to any of the merged leaf topics
         merged_leaf_set = set(merged_leaf_ids)
-        topics_array = np.array(topic_model.topics_)
         doc_indices = np.where(np.isin(topics_array, list(merged_leaf_set)))[0]
         merged_docs = [docs[index] for index in doc_indices]
 

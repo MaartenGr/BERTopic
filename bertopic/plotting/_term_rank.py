@@ -76,15 +76,14 @@ def visualize_term_rank(
 
     # Create figure
     lines = []
+    labels_per_topic = topic_model._topics.custom_labels
     for topic, x, y in zip(topic_ids, indices, values):
         if not any(y > 1.5):
             # labels
             if isinstance(custom_labels, str):
-                label = f"{topic}_" + "_".join(
-                    next(zip(*topic_model.topic_aspects_[custom_labels][topic]))[:3]
-                )
-            elif topic_model.custom_labels_ is not None and custom_labels:
-                label = topic_model._topics.custom_labels[topic]
+                label = f"{topic}_" + "_".join(topic_model.get_representation(topic, custom_labels).words[:3])
+            elif custom_labels and labels_per_topic is not None:
+                label = labels_per_topic[topic]
             else:
                 label = f"<b>Topic {topic}</b>:" + "_".join(
                     [word[0] for word in topic_model.get_topic(topic)]

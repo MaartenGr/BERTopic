@@ -73,10 +73,9 @@ def visualize_topics_per_class(
     # Prepare data
     if isinstance(custom_labels, str):
         topic_names = [
-            [[str(topic), None]] + topic_model.topic_aspects_[custom_labels][topic]
+            f"{topic}_" + "_".join(topic_model.get_representation(topic, custom_labels).words[:3])
             for topic in topic_model.topic_labels_
         ]
-        topic_names = ["_".join([label[0] for label in labels[:4]]) for labels in topic_names]
         topic_names = [label if len(label) < 30 else label[:27] + "..." for label in topic_names]
         topic_names = {key: topic_names[index] for index, key in enumerate(topic_model.topic_labels_.keys())}
     elif topic_model.custom_labels_ is not None and custom_labels:

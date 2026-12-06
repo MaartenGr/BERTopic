@@ -67,14 +67,15 @@ def visualize_distribution(
     vals = probabilities[probabilities >= min_probability].tolist()
 
     # Create labels
+    labels_per_topic = topic_model._topics.custom_labels
     if isinstance(custom_labels, str):
         labels = [
-            [[str(topic), None]] + topic_model.topic_aspects_[custom_labels][topic] for topic in labels_idx
+            f"{topic}_" + "_".join(topic_model.get_representation(topic, custom_labels).words[:3])
+            for topic in labels_idx
         ]
-        labels = ["_".join([label[0] for label in l[:4]]) for l in labels]  # noqa: E741
         labels = [label if len(label) < 30 else label[:27] + "..." for label in labels]
-    elif topic_model.custom_labels_ is not None and custom_labels:
-        labels = [topic_model._topics.custom_labels[topic] for topic in labels_idx]
+    elif custom_labels and labels_per_topic is not None:
+        labels = [labels_per_topic[topic] for topic in labels_idx]
     else:
         labels = []
         for idx in labels_idx:

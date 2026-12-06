@@ -217,7 +217,7 @@ def approximate_distribution(
                 # Take empty documents into account
                 matrix = np.array(matrix)
                 if len(matrix.shape) == 1:
-                    matrix = np.zeros((1, len(topic_model.topic_labels_) - topic_model._outliers))
+                    matrix = np.zeros((1, similarity.shape[1]))
 
                 topic_token_distribution.append(np.array(matrix))
                 topic_distribution.append(np.add.reduce(matrix))

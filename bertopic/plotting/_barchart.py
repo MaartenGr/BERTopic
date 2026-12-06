@@ -62,14 +62,15 @@ def visualize_barchart(
     topics = select_topics(topic_model, topics, top_n_topics)
 
     # Initialize figure
+    labels_per_topic = topic_model._topics.custom_labels
     if isinstance(custom_labels, str):
         subplot_titles = [
-            [[str(topic), None]] + topic_model.topic_aspects_[custom_labels][topic] for topic in topics
+            f"{topic}_" + "_".join(topic_model.get_representation(topic, custom_labels).words[:3])
+            for topic in topics
         ]
-        subplot_titles = ["_".join([label[0] for label in labels[:4]]) for labels in subplot_titles]
         subplot_titles = [label if len(label) < 30 else label[:27] + "..." for label in subplot_titles]
-    elif topic_model.custom_labels_ is not None and custom_labels:
-        subplot_titles = [topic_model._topics.custom_labels[topic] for topic in topics]
+    elif custom_labels and labels_per_topic is not None:
+        subplot_titles = [labels_per_topic[topic] for topic in topics]
     else:
         subplot_titles = [f"Topic {topic}" for topic in topics]
     columns = 4

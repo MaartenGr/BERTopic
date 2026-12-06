@@ -235,15 +235,16 @@ def visualize_hierarchical_documents(
     # Prepare topic names of original and merged topics
     trace_names = []
     topic_names = {}
+    labels_per_topic = topic_model._topics.custom_labels
     for topic in range(hierarchical_topics["Parent_ID"].cast(nw.Int64).max() + 1):
         if topic < hierarchical_topics["Parent_ID"].cast(nw.Int64).min():
             if topic_model.get_topic(topic):
                 if isinstance(custom_labels, str):
                     trace_name = f"{topic}_" + "_".join(
-                        next(zip(*topic_model.topic_aspects_[custom_labels][topic]))[:3]
+                        topic_model.get_representation(topic, custom_labels).words[:3]
                     )
-                elif topic_model.custom_labels_ is not None and custom_labels:
-                    trace_name = topic_model._topics.custom_labels[topic]
+                elif custom_labels and labels_per_topic is not None:
+                    trace_name = labels_per_topic[topic]
                 else:
                     trace_name = f"{topic}_" + "_".join(
                         [word[:20] for word, _ in topic_model.get_topic(topic)][:3]

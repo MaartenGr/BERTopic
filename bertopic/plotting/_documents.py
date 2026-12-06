@@ -152,14 +152,15 @@ def visualize_documents(
     )
 
     # Prepare text and names
+    labels_per_topic = topic_model._topics.custom_labels
     if isinstance(custom_labels, str):
         names = [
-            [[str(topic), None]] + topic_model.topic_aspects_[custom_labels][topic] for topic in unique_topics
+            f"{topic}_" + "_".join(topic_model.get_representation(topic, custom_labels).words[:3])
+            for topic in unique_topics
         ]
-        names = ["_".join([label[0] for label in labels[:4]]) for labels in names]
         names = [label if len(label) < 30 else label[:27] + "..." for label in names]
-    elif topic_model.custom_labels_ is not None and custom_labels:
-        names = [topic_model._topics.custom_labels[topic] for topic in unique_topics]
+    elif custom_labels and labels_per_topic is not None:
+        names = [labels_per_topic[topic] for topic in unique_topics]
     else:
         names = [
             f"{topic}_" + "_".join([word for word, value in topic_model.get_topic(topic)][:3])

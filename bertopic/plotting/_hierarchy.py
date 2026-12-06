@@ -152,22 +152,20 @@ def visualize_hierarchy(
         color_threshold=color_threshold,
     )
 
-    # Create nicer labels
+    # Create nicer labels. Each tick is the position of its topic in `topics`
     axis = "yaxis" if orientation == "left" else "xaxis"
+    tick_topics = [topics[int(tick)] for tick in fig.layout[axis]["ticktext"]]
+    labels_per_topic = topic_model._topics.custom_labels
     if isinstance(custom_labels, str):
         new_labels = [
-            [[str(topics[int(x)]), None]] + topic_model.topic_aspects_[custom_labels][topics[int(x)]]
-            for x in fig.layout[axis]["ticktext"]
+            f"{topic}_" + "_".join(topic_model.get_representation(topic, custom_labels).words[:3])
+            for topic in tick_topics
         ]
-        new_labels = ["_".join([label[0] for label in labels[:4]]) for labels in new_labels]
         new_labels = [label if len(label) < 30 else label[:27] + "..." for label in new_labels]
-    elif topic_model.custom_labels_ is not None and custom_labels:
-        new_labels = [topic_model._topics.custom_labels[topics[int(x)]] for x in fig.layout[axis]["ticktext"]]
+    elif custom_labels and labels_per_topic is not None:
+        new_labels = [labels_per_topic[topic] for topic in tick_topics]
     else:
-        new_labels = [
-            [[str(topics[int(x)]), None], *topic_model.get_topic(topics[int(x)])]
-            for x in fig.layout[axis]["ticktext"]
-        ]
+        new_labels = [[[str(topic), None], *topic_model.get_topic(topic)] for topic in tick_topics]
         new_labels = ["_".join([label[0] for label in labels[:4]]) for labels in new_labels]
         new_labels = [label if len(label) < 30 else label[:27] + "..." for label in new_labels]
 
@@ -289,6 +287,7 @@ def _get_annotations(
         topic_vals[val] = [key]
 
     parent_topic = dict(zip(df["Parent_ID"].to_list(), df["Topics"].to_list()))
+    labels_per_topic = topic_model._topics.custom_labels
 
     # loop through every trace (scatter plot) in dendrogram
     text_annotations = []
@@ -299,10 +298,10 @@ def _get_annotations(
         if len(fst_topic) == 1:
             if isinstance(custom_labels, str):
                 fst_name = f"{fst_topic[0]}_" + "_".join(
-                    next(zip(*topic_model.topic_aspects_[custom_labels][fst_topic[0]]))[:3]
+                    topic_model.get_representation(fst_topic[0], custom_labels).words[:3]
                 )
-            elif topic_model.custom_labels_ is not None and custom_labels:
-                fst_name = topic_model._topics.custom_labels[fst_topic[0]]
+            elif custom_labels and labels_per_topic is not None:
+                fst_name = labels_per_topic[fst_topic[0]]
             else:
                 fst_name = "_".join([word for word, _ in topic_model.get_topic(fst_topic[0])][:5])
         else:
@@ -313,10 +312,10 @@ def _get_annotations(
         if len(scnd_topic) == 1:
             if isinstance(custom_labels, str):
                 scnd_name = f"{scnd_topic[0]}_" + "_".join(
-                    next(zip(*topic_model.topic_aspects_[custom_labels][scnd_topic[0]]))[:3]
+                    topic_model.get_representation(scnd_topic[0], custom_labels).words[:3]
                 )
-            elif topic_model.custom_labels_ is not None and custom_labels:
-                scnd_name = topic_model._topics.custom_labels[scnd_topic[0]]
+            elif custom_labels and labels_per_topic is not None:
+                scnd_name = labels_per_topic[scnd_topic[0]]
             else:
                 scnd_name = "_".join([word for word, _ in topic_model.get_topic(scnd_topic[0])][:5])
         else:
