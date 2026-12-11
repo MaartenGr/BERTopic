@@ -2,7 +2,11 @@ import copy
 import pytest
 import numpy as np
 import pandas as pd
+from sklearn.datasets import make_blobs
 from sklearn.feature_extraction.text import CountVectorizer
+from hdbscan import HDBSCAN
+from bertopic import BERTopic
+from bertopic.dimensionality import BaseDimensionalityReduction
 
 
 @pytest.mark.parametrize(
@@ -182,3 +186,76 @@ def test_find_topics(model, request):
 
     assert np.mean(similarity) > 0.1
     assert len(similar_topics) > 0
+
+
+def _fit_probability_model():
+    X, y = make_blobs(n_samples=120, centers=6, n_features=6, cluster_std=0.12, random_state=42)
+    docs = [f"group{label} topic documents words {i}" for i, label in enumerate(y)]
+    model = BERTopic(
+        umap_model=BaseDimensionalityReduction(),
+        hdbscan_model=HDBSCAN(min_cluster_size=5, prediction_data=True),
+        calculate_probabilities=True,
+    ).fit(docs, X)
+    return model, docs
+
+
+def test_topic_reduction_repeated_same_target():
+    model, docs = _fit_probability_model()
+    model.reduce_topics(docs, nr_topics=4)
+    topics_after_first = list(model.topics_)
+    probs_after_first = model.probabilities_.copy()
+
+    model.reduce_topics(docs, nr_topics=4)
+
+    assert model.topics_ == topics_after_first
+    assert model.probabilities_.shape == probs_after_first.shape
+    np.testing.assert_allclose(model.probabilities_, probs_after_first)
+
+
+def test_topic_reduction_noop_fresh_model():
+    model, docs = _fit_probability_model()
+    initial_topics = list(model.topics_)
+    initial_probs = model.probabilities_.copy()
+    current_nr_topics = len(model.get_topics())
+
+    model.reduce_topics(docs, nr_topics=current_nr_topics)
+    assert model.topics_ == initial_topics
+    np.testing.assert_allclose(model.probabilities_, initial_probs)
+
+    model.reduce_topics(docs, nr_topics=current_nr_topics + 4)
+    assert model.topics_ == initial_topics
+    np.testing.assert_allclose(model.probabilities_, initial_probs)
+
+
+def test_topic_reduction_noop_after_reduction():
+    model, docs = _fit_probability_model()
+    model.reduce_topics(docs, nr_topics=4)
+    topics_after_first = list(model.topics_)
+    probs_after_first = model.probabilities_.copy()
+
+    model.reduce_topics(docs, nr_topics=5)
+
+    assert model.topics_ == topics_after_first
+    assert model.probabilities_.shape == probs_after_first.shape
+    np.testing.assert_allclose(model.probabilities_, probs_after_first)
+
+
+def test_topic_reduction_auto_probabilities():
+    model, docs = _fit_probability_model()
+    model.reduce_topics(docs, nr_topics="auto")
+
+    expected_nr_cols = len(model.get_topics()) - model._outliers
+    assert model.probabilities_.shape == (len(docs), expected_nr_cols)
+    assert np.all(np.isfinite(model.probabilities_))
+    assert np.all(model.probabilities_ >= 0)
+
+    mappings = model.topic_mapper_.get_mappings(original_topics=True)
+    valid_topics = set(model.topics_)
+    assert set(mappings.values()).issubset(valid_topics)
+
+    topics_after_auto = list(model.topics_)
+    probs_after_auto = model.probabilities_.copy()
+    model.reduce_topics(docs, nr_topics=len(model.get_topics()))
+
+    assert model.topics_ == topics_after_auto
+    np.testing.assert_allclose(model.probabilities_, probs_after_auto)
