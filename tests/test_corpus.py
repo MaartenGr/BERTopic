@@ -78,8 +78,8 @@ def test_corpus_has_no_probability_or_remapping_state():
         Corpus(documents=["first"]) + Corpus(documents=["second"])
 
 
-def test_fitted_corpus_does_not_keep_topic_assignments():
-    """The corpus kept on a fitted model leaves `topics` empty so it cannot drift from `Topics`."""
+def test_fitted_model_does_not_keep_the_corpus(tmp_path):
+    """A fitted model drops the training corpus so it stays lean in memory and in pickle saves."""
     from bertopic import BERTopic
     from bertopic.cluster import BaseCluster
     from bertopic.dimensionality import BaseDimensionalityReduction
@@ -88,7 +88,14 @@ def test_fitted_corpus_does_not_keep_topic_assignments():
     docs = ["space shuttle nasa launch", "rocket orbit planet", "hockey puck ice game", "team goals match"]
     topic_model.fit(docs, embeddings=np.repeat(np.eye(2, 4), 2, axis=0), y=[0, 0, 1, 1])
 
-    assert topic_model._data.topics is None
+    assert not hasattr(topic_model, "_data")
+    assert not any(isinstance(value, Corpus) for value in vars(topic_model).values())
+
+    saved = tmp_path / "model.pkl"
+    topic_model.save(saved, serialization="pickle", save_embedding_model=False)
+    loaded = BERTopic.load(saved)
+    assert not hasattr(loaded, "_data")
+    assert not any(isinstance(value, Corpus) for value in vars(loaded).values())
 
 
 @pytest.mark.skipif(not pillow_available(), reason="Pillow not available")

@@ -516,9 +516,6 @@ class BERTopic:
         # With zero-shot topics, probability will come from cosine similarity, and the HDBSCAN model will be removed
         zeroshot.update_probabilities(self, corpus, zeroshot_assignments)
 
-        # Assign to public attributes
-        self._data = corpus
-
         return self._topics.predictions, self._topics.probabilities
 
     def fit(
