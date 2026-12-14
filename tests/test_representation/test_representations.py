@@ -338,3 +338,139 @@ def test_variations_apply_the_main_model_when_asked(
 
     # A topic whose documents in a group are all empty has no words to raise, so none may be left lowercase
     assert not variation(topic_model, documents, groups, use_representation_model=True).str.islower().any()
+
+
+def test_edits_rerun_aspects_and_chained_models_only_on_changed_topics(
+    documents, document_embeddings, embedding_model, uppercase_label
+):
+    """Dict aspects, chained models, and KeyBERT receive only changed topics with aligned c-TF-IDF rows."""
+    from transformers.pipelines.base import Pipeline
+
+    from bertopic._topics import Label
+    from bertopic.representation import BaseRepresentation, KeyBERTInspired, ZeroShotClassification
+
+    class AlignmentChecker(BaseRepresentation):
+        def __init__(self):
+            self.seen_topics = []
+
+        def extract_topics(self, topic_model, corpus, topic_representations, c_tf_idf):
+            assert corpus.topic_ids() == list(topic_representations)
+            assert c_tf_idf.shape[0] == len(topic_representations)
+            self.seen_topics.append(list(topic_representations))
+            return {topic_id: Label(f"CHECK_{topic_id}") for topic_id in topic_representations}
+
+    @Pipeline.register
+    class FakeZeroShotPipeline:
+        def __init__(self):
+            self.call_sizes = []
+
+        def __call__(self, descriptions, candidate_topics, **kwargs):
+            self.call_sizes.append(len(descriptions))
+            return [{"labels": [candidate_topics[0]], "scores": [0.95]} for _ in descriptions]
+
+    # 1. Dict without Main: Main c-TF-IDF updates globally; named aspects rerun only on merged topic
+    checker = AlignmentChecker()
+    zs_pipeline = FakeZeroShotPipeline()
+
+    model = fast_model(
+        embedding_model,
+        {
+            "Label": uppercase_label,
+            "Check": checker,
+            "KeyBERT": KeyBERTInspired(),
+            "MMR": MaximalMarginalRelevance(),
+            "ZeroShot": ZeroShotClassification(["tech", "sports"], model=zs_pipeline),
+        },
+    ).fit(documents, document_embeddings)
+
+    assert len(uppercase_label.calls[-1]) == 5
+    assert zs_pipeline.call_sizes == [5]
+    untouched_before = {
+        topic_id: (
+            model.topic_aspects_["Label"][topic_id],
+            model.topic_aspects_["KeyBERT"][topic_id],
+            model.topic_aspects_["MMR"][topic_id],
+        )
+        for topic_id in (0, 3, 4)
+    }
+    sizes_before = dict(model.topic_sizes_)
+
+    model.merge_topics(documents, [1, 2])
+    model._topics.check()
+
+    assert len(uppercase_label.calls[-1]) == 1
+    assert len(checker.seen_topics[-1]) == 1
+    assert zs_pipeline.call_sizes == [5, 1]
+    assert model.c_tf_idf_.shape[0] == 4
+
+    # Find each untouched topic by its unchanged document count and confirm its aspects stayed intact
+    merged_id = checker.seen_topics[-1][0]
+    for old_id, old_aspects in untouched_before.items():
+        matches = [
+            topic_id
+            for topic_id, size in model.topic_sizes_.items()
+            if topic_id != merged_id and size == sizes_before[old_id]
+        ]
+        assert any(
+            (
+                model.topic_aspects_["Label"][topic_id],
+                model.topic_aspects_["KeyBERT"][topic_id],
+                model.topic_aspects_["MMR"][topic_id],
+            )
+            == old_aspects
+            for topic_id in matches
+        )
+
+    # 2. Dict with Main + chained list: both Main and Chain run only on the single merged topic
+    main_checker = AlignmentChecker()
+    chain_model = fast_model(
+        embedding_model,
+        {"Main": main_checker, "Chain": [KeyBERTInspired(), MaximalMarginalRelevance()]},
+    ).fit(documents, document_embeddings)
+    chain_model.merge_topics(documents, [3, 4])
+    chain_model._topics.check()
+
+    assert len(main_checker.seen_topics[-1]) == 1
+    assert all(len(words) == 10 for words in chain_model.topic_aspects_["Chain"].values())
+
+
+def test_multimodal_merge_reruns_media_representation_only_for_merged_topic():
+    """Merging multimodal topics preserves untouched topics' Media representations."""
+    PIL = pytest.importorskip("PIL.Image")
+
+    from bertopic.representation import MultiModalRepresentation
+
+    images = [PIL.new("RGB", (16, 16), color) for color in ("red", "red", "blue", "blue", "green", "green")]
+    captions = [
+        "red apple fruit",
+        "red cherry berry",
+        "blue ocean water",
+        "blue sky cloud",
+        "green forest leaf",
+        "green grass moss",
+    ]
+    embeddings = np.repeat(np.eye(3, 4), 2, axis=0)
+    media_rep = MultiModalRepresentation(model=lambda items: ["caption"] * len(items))
+    calls = []
+    original_extract = media_rep.extract_topics
+
+    def counting_extract(topic_model, corpus, topic_representations, c_tf_idf, embeddings=None):
+        calls.append(list(topic_representations))
+        return original_extract(topic_model, corpus, topic_representations, c_tf_idf, embeddings=embeddings)
+
+    media_rep.extract_topics = counting_extract
+    model = BERTopic(
+        umap_model=BaseDimensionalityReduction(),
+        hdbscan_model=BaseCluster(),
+        representation_model={"Media": media_rep},
+    )
+    model.fit(captions, embeddings=embeddings, images=images, y=[0, 0, 1, 1, 2, 2])
+    assert calls == [[0, 1, 2]]
+    untouched_media = model._topics[2].representations["Media"]
+
+    model.merge_topics(captions, [0, 1], images=images)
+    model._topics.check()
+
+    assert len(calls) == 2
+    assert len(calls[-1]) == 1
+    assert model._topics[1].representations["Media"] is untouched_media
