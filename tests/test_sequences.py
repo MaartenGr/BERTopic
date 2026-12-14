@@ -104,6 +104,16 @@ def merge_with_a_copy(topic_model, documents, embeddings):
     return BERTopic.merge_models([topic_model, copy.deepcopy(topic_model)])
 
 
+def split_a_topic(topic_model, documents, embeddings):
+    largest = max(
+        (topic_id for topic_id in topic_model.topic_sizes_ if topic_id != -1),
+        key=topic_model.topic_sizes_.get,
+    )
+    new_ids = topic_model.split_topic(documents, topic=largest, nr_topics=2, embeddings=embeddings)
+    assert len(new_ids) == 2
+    return topic_model
+
+
 @pytest.mark.parametrize(
     ("model", "steps"),
     [
@@ -156,6 +166,16 @@ def merge_with_a_copy(topic_model, documents, embeddings):
             "zeroshot_topic_model",
             [reduce_to_ten_topics, delete_a_topic],
             id="zero-shot, reduce, then delete",
+        ),
+        pytest.param(
+            "base_topic_model",
+            [split_a_topic, merge_two_topics],
+            id="split, then merge",
+        ),
+        pytest.param(
+            "kmeans_pca_topic_model",
+            [delete_a_topic, split_a_topic],
+            id="delete, then split without outliers",
         ),
     ],
 )

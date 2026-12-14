@@ -295,3 +295,145 @@ def test_the_model_card_shows_each_topics_own_size(base_topic_model):
 
     rows = [row.split("|") for row in card.splitlines() if re.match(r"\| -?\d+ \|", row)]
     assert {int(row[1]): int(row[3]) for row in rows} == base_topic_model.topic_sizes_
+
+
+def _mixed_topic_corpus():
+    """Small deterministic corpus where topic 0 mixes two clearly separated sub-themes."""
+    groups = [
+        (
+            -1,
+            ["random noise chatter", "misc unrelated chatter"],
+            [[0.2, 0.2, 0.2, 0.8], [0.8, 0.2, 0.2, 0.2]],
+        ),
+        (
+            0,
+            [
+                "space shuttle launch orbit",
+                "nasa rocket planet mission",
+                "moon satellite astronaut flight",
+                "hockey puck ice skates",
+                "goalie rink arena match",
+                "team goals stadium hockey",
+            ],
+            [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.98, 0.05, 0.0, 0.0],
+                [0.97, 0.0, 0.05, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.05, 0.98, 0.0, 0.0],
+                [0.0, 0.97, 0.05, 0.0],
+            ],
+        ),
+        (
+            1,
+            [
+                "garden flowers soil rain",
+                "trees forest leaves spring",
+                "plants roots petals bloom",
+                "shrubs grass lawn sunlight",
+            ],
+            [[0.0, 0.0, 1.0, 0.0]] * 4,
+        ),
+    ]
+    docs, topics, embeddings = [], [], []
+    for topic_id, topic_docs, vectors in groups:
+        docs.extend(topic_docs)
+        topics.extend([topic_id] * len(topic_docs))
+        embeddings.extend(vectors)
+    return docs, topics, np.array(embeddings, dtype=float)
+
+
+def test_split_topic_separates_a_mixed_topic():
+    """Splitting a mixed topic creates distinct sub-topics with real centroids and passes every rule."""
+    from bertopic.cluster import BaseCluster
+    from bertopic.dimensionality import BaseDimensionalityReduction
+
+    docs, topics, embeddings = _mixed_topic_corpus()
+    model = BERTopic(umap_model=BaseDimensionalityReduction(), hdbscan_model=BaseCluster())
+    model.fit(docs, embeddings=embeddings, y=topics)
+
+    new_ids = model.split_topic(docs, topic=0, nr_topics=2, embeddings=embeddings)
+    model._topics.check()
+
+    assert len(new_ids) == 2
+    assert len(model.topic_sizes_) == 4
+    assert model.c_tf_idf_.shape[0] == 4
+    assert set(model.topics_[2:5]) != set(model.topics_[5:8])
+    assert len(set(model.topics_[2:5])) == 1
+    assert len(set(model.topics_[5:8])) == 1
+    assert set(model.topics_[2:8]) == set(new_ids)
+
+    # Each split sub-topic gets the real centroid of its own rows and predicts matching queries
+    space_id, hockey_id = model.topics_[2], model.topics_[5]
+    assert np.allclose(model._topics[space_id].embedding, embeddings[2:5].mean(axis=0))
+    assert np.allclose(model._topics[hockey_id].embedding, embeddings[5:8].mean(axis=0))
+    predicted, _ = model.transform(
+        ["orbit", "puck"], embeddings=np.array([[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0]])
+    )
+    assert list(predicted) == [space_id, hockey_id]
+
+    # Splitting -1 turns outliers into normal topics and removes -1
+    outlier_split = model.split_topic(docs, topic=-1, nr_topics=2, embeddings=embeddings)
+    model._topics.check()
+    assert len(outlier_split) == 2
+    assert -1 not in model.topic_sizes_
+
+
+def test_split_topic_without_embeddings_embeds_only_that_topic():
+    """Without precomputed embeddings, `split_topic` embeds only the documents of the split topic."""
+    from bertopic.backend import BaseEmbedder
+    from bertopic.cluster import BaseCluster
+    from bertopic.dimensionality import BaseDimensionalityReduction
+
+    docs, topics, embeddings = _mixed_topic_corpus()
+    lookup = dict(zip(docs, embeddings))
+
+    class RecordingEmbedder(BaseEmbedder):
+        def __init__(self):
+            self.batch_sizes = []
+
+        def embed(self, documents, verbose=False):
+            self.batch_sizes.append(len(documents))
+            return np.array([lookup[doc] for doc in documents], dtype=float)
+
+    embedder = RecordingEmbedder()
+    model = BERTopic(
+        embedding_model=embedder, umap_model=BaseDimensionalityReduction(), hdbscan_model=BaseCluster()
+    )
+    model.fit(docs, embeddings=embeddings, y=topics)
+    embedder.batch_sizes.clear()
+
+    new_ids = model.split_topic(docs, topic=0, nr_topics=2)
+    model._topics.check()
+
+    assert embedder.batch_sizes == [6]
+    assert set(model.topics_[2:8]) == set(new_ids)
+    assert len(set(model.topics_[2:5])) == 1
+    assert len(set(model.topics_[5:8])) == 1
+    assert model.topics_[2] != model.topics_[5]
+
+
+def test_split_topic_validates_inputs():
+    """Invalid split requests raise clear ValueErrors without mutating the model."""
+    from bertopic.cluster import BaseCluster
+    from bertopic.dimensionality import BaseDimensionalityReduction
+
+    docs, topics, embeddings = _mixed_topic_corpus()
+    model = BERTopic(umap_model=BaseDimensionalityReduction(), hdbscan_model=BaseCluster())
+    model.fit(docs, embeddings=embeddings, y=topics)
+    before = list(model.topics_)
+
+    with pytest.raises(ValueError, match="does not exist"):
+        model.split_topic(docs, topic=99, embeddings=embeddings)
+    with pytest.raises(ValueError, match="nr_topics"):
+        model.split_topic(docs, topic=0, nr_topics=1, embeddings=embeddings)
+    with pytest.raises(ValueError, match="nr_topics"):
+        model.split_topic(docs, topic=0, nr_topics=True, embeddings=embeddings)
+    with pytest.raises(ValueError, match="cannot be split"):
+        model.split_topic(docs, topic=-1, nr_topics=3, embeddings=embeddings)
+    with pytest.raises(ValueError, match="match"):
+        model.split_topic(docs[:-1], topic=0, embeddings=embeddings[:-1])
+    with pytest.raises(ValueError, match="embedding"):
+        model.split_topic(docs, topic=0)
+
+    assert model.topics_ == before

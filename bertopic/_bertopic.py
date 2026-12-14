@@ -57,7 +57,7 @@ except (ImportError, ModuleNotFoundError):
 
 from sklearn.preprocessing import normalize
 from sklearn import __version__ as sklearn_version
-from sklearn.cluster import AgglomerativeClustering
+from sklearn.cluster import AgglomerativeClustering, KMeans
 from sklearn.decomposition import PCA
 from sklearn.metrics.pairwise import cosine_similarity
 from sklearn.feature_extraction.text import CountVectorizer, TfidfTransformer
@@ -1656,6 +1656,100 @@ class BERTopic:
         # Recalculate c-TF-IDF globally and rerun representation models only on merged topics
         self._extract_representations(corpus, changed_topics=changed_topics)
         self._save_representative_docs(corpus)
+
+    def split_topic(
+        self,
+        docs: list[str],
+        topic: int,
+        nr_topics: int = 2,
+        embeddings: np.ndarray | None = None,
+        *,
+        images: list | None = None,
+        audio: list | None = None,
+        video: list | None = None,
+        code: list[str] | None = None,
+    ) -> list[int]:
+        """Split a single topic into multiple sub-topics.
+
+        Clusters the L2-normalized document embeddings of `topic` with K-Means, replaces
+        `topic` with the resulting sub-topics, renumbers topics by frequency, recomputes
+        c-TF-IDF globally, and reruns representation models only on the new sub-topics.
+
+        Arguments:
+            docs: The documents used when calling `fit` or `fit_transform`.
+            topic: The topic ID to split (including `-1` to cluster outliers).
+            nr_topics: Number of sub-topics to split `topic` into (at least 2).
+            embeddings: Optional precomputed embeddings for `docs`. When omitted, only the
+                        documents belonging to `topic` are embedded.
+            images: Images used when calling `fit` or `fit_transform`.
+            audio: Audio paths used when calling `fit` or `fit_transform`.
+            video: Video paths used when calling `fit` or `fit_transform`.
+            code: Source code used when calling `fit` or `fit_transform`.
+
+        Returns:
+            The final frequency-sorted topic IDs of the newly created sub-topics.
+
+        Examples:
+        ```python
+        new_topic_ids = topic_model.split_topic(docs, topic=0, nr_topics=3)
+        ```
+        """
+        check_is_fitted(self)
+        check_documents_type(docs)
+        if topic not in self._topics.topics:
+            raise ValueError(f"Topic {topic} does not exist.")
+        if not isinstance(nr_topics, (int, np.integer)) or isinstance(nr_topics, bool) or nr_topics < 2:
+            raise ValueError("`nr_topics` must be an integer of at least 2.")
+
+        corpus = Corpus.from_inputs(
+            documents=docs, images=images, audio=audio, video=video, code=code, embeddings=embeddings
+        )
+        if len(corpus) != len(self.topics_):
+            raise ValueError(
+                f"Number of documents ({len(corpus)}) does not match fitted topics ({len(self.topics_)})."
+            )
+
+        member_indices = [index for index, topic_id in enumerate(self.topics_) if topic_id == topic]
+        if len(member_indices) < nr_topics:
+            raise ValueError(
+                f"Topic {topic} has {len(member_indices)} document(s) and cannot be split into {nr_topics}."
+            )
+
+        # Reuse passed embeddings, or embed only the rows belonging to `topic`
+        if corpus.embeddings is None:
+            if self.embedding_model is None:
+                raise ValueError(
+                    "Pass `embeddings` or instantiate BERTopic with an `embedding_model` to split a topic."
+                )
+            member_embeddings = self._embed_corpus(
+                corpus.get_corpus_by_indices(member_indices), verbose=self.verbose
+            )
+            topic_embeddings = {topic_obj.id: topic_obj.embedding for topic_obj in self._topics}
+            doc_embeddings = np.array([topic_embeddings[topic_id] for topic_id in self.topics_])
+            doc_embeddings[member_indices] = member_embeddings
+            corpus.embeddings = doc_embeddings
+        else:
+            member_embeddings = corpus.embeddings[member_indices]
+
+        # Cluster L2-normalized member embeddings and assign fresh topic IDs
+        sub_labels = KMeans(n_clusters=int(nr_topics), n_init=10, random_state=42).fit_predict(
+            normalize(member_embeddings, norm="l2")
+        )
+        next_id = max(self._topics.topic_ids(), default=-1) + 1
+        new_ids = [next_id + offset for offset in range(int(nr_topics))]
+        predictions = list(self.topics_)
+        for row_index, sub_label in zip(member_indices, sub_labels):
+            predictions[row_index] = new_ids[int(sub_label)]
+
+        # Update Topics, renumber by frequency, and rerun representation models only on new sub-topics
+        self._topics.assign(predictions, probabilities=None)
+        split_topics = [self._topics[topic_id] for topic_id in new_ids if topic_id in self._topics.topics]
+        self._topics.sort_by_frequency()
+        final_ids = sorted(topic_obj.id for topic_obj in split_topics)
+
+        self._extract_representations(corpus, changed_topics=set(final_ids))
+        self._save_representative_docs(corpus)
+        return final_ids
 
     def delete_topics(self, topics_to_delete: list[int] | int) -> None:
         """Delete topics from the topic model.

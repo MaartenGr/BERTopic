@@ -465,3 +465,53 @@ def test_update_topics_calls_the_llm_only_for_changed_topics(stand_in_clients):
         before = len(llm.prompts)
         model.update_topics(docs, **kwargs)
         assert len(llm.prompts) == before + 5
+
+
+def test_split_topic_calls_the_llm_only_for_the_new_topics(stand_in_clients):
+    """Splitting a topic prompts the LLM only for the newly created sub-topics."""
+    import numpy as np
+
+    from bertopic import BERTopic
+    from bertopic.cluster import BaseCluster
+    from bertopic.dimensionality import BaseDimensionalityReduction
+
+    docs = [
+        "space shuttle launch orbit",
+        "nasa rocket planet mission",
+        "moon satellite astronaut flight",
+        "hockey puck ice skates",
+        "goalie rink arena match",
+        "team goals stadium hockey",
+        "garden flowers soil rain",
+        "trees forest leaves spring",
+        "plants roots petals bloom",
+        "shrubs grass lawn sunlight",
+    ]
+    embeddings = np.array(
+        [
+            [1.0, 0.0, 0.0],
+            [0.98, 0.05, 0.0],
+            [0.97, 0.0, 0.05],
+            [0.0, 1.0, 0.0],
+            [0.05, 0.98, 0.0],
+            [0.0, 0.97, 0.05],
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, 1.0],
+        ]
+    )
+    llm = StandInLLM(answer=lambda index: f"LLM {index}")
+    model = BERTopic(
+        umap_model=BaseDimensionalityReduction(),
+        hdbscan_model=BaseCluster(),
+        representation_model=build("OpenAI", stand_in_clients, llm),
+    ).fit(docs, embeddings=embeddings, y=[0] * 6 + [1] * 4)
+    assert len(llm.prompts) == 2
+    untouched_label = _topic_labels(model)[1]
+
+    new_ids = model.split_topic(docs, topic=0, nr_topics=2, embeddings=embeddings)
+    assert len(llm.prompts) == 4
+    labels = _topic_labels(model)
+    assert {labels[topic_id] for topic_id in new_ids} == {"LLM 2", "LLM 3"}
+    assert untouched_label in labels.values()
