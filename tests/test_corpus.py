@@ -52,10 +52,43 @@ def test_mismatched_embeddings_are_rejected():
 
 def test_mismatched_topics_are_rejected():
     """Assignments must line up with documents, which the length guard enforces."""
-    corpus = Corpus(documents=["first", "second"])
+    with pytest.raises(ValueError):
+        Corpus(documents=["first", "second"], topics=np.array([0, 1, 2]))
 
+    corpus = Corpus(documents=["first", "second"])
     with pytest.raises(ValueError):
         corpus.topics = np.array([0, 1, 2])
+
+
+def test_corpus_has_no_probability_or_remapping_state():
+    """Probabilities and topic-order machinery live on `Topics`, not `Corpus`."""
+    for removed in (
+        "probabilities",
+        "_zeroshot_labels",
+        "has_outliers",
+        "has_zeroshot_labels",
+        "_outliers",
+        "sort_topics_by_frequency",
+        "images",
+        "get_documents_by_indices",
+    ):
+        assert not hasattr(Corpus, removed)
+
+    with pytest.raises(TypeError):
+        Corpus(documents=["first"]) + Corpus(documents=["second"])
+
+
+def test_fitted_corpus_does_not_keep_topic_assignments():
+    """The corpus kept on a fitted model leaves `topics` empty so it cannot drift from `Topics`."""
+    from bertopic import BERTopic
+    from bertopic.cluster import BaseCluster
+    from bertopic.dimensionality import BaseDimensionalityReduction
+
+    topic_model = BERTopic(umap_model=BaseDimensionalityReduction(), hdbscan_model=BaseCluster())
+    docs = ["space shuttle nasa launch", "rocket orbit planet", "hockey puck ice game", "team goals match"]
+    topic_model.fit(docs, embeddings=np.repeat(np.eye(2, 4), 2, axis=0), y=[0, 0, 1, 1])
+
+    assert topic_model._data.topics is None
 
 
 @pytest.mark.skipif(not pillow_available(), reason="Pillow not available")
@@ -64,7 +97,8 @@ def test_media_may_be_supplied_without_documents(image_paths):
     corpus = Corpus(media=image_paths, modality=Modality.IMAGE)
 
     assert len(corpus) == len(image_paths)
-    assert corpus.images == image_paths
+    assert corpus.media == image_paths
+    assert corpus.modality == [Modality.IMAGE] * len(image_paths)
     assert not any(corpus.documents)
 
 
@@ -88,7 +122,8 @@ def test_a_row_may_carry_both_text_and_media():
     corpus = Corpus(documents=["a cat", "a dog"], media=["cat.png", "dog.png"], modality=Modality.IMAGE)
 
     assert corpus.documents == ["a cat", "a dog"]
-    assert corpus.images == ["cat.png", "dog.png"]
+    assert corpus.media == ["cat.png", "dog.png"]
+    assert corpus.modality == [Modality.IMAGE, Modality.IMAGE]
     assert all(corpus.documents)
 
 
@@ -100,7 +135,8 @@ def test_rows_may_each_have_their_own_modality():
         modality=[Modality.TEXT, Modality.IMAGE],
     )
 
-    assert corpus.images == ["picture.png"]
+    assert corpus.media == [None, "picture.png"]
+    assert corpus.modality == [Modality.TEXT, Modality.IMAGE]
     assert len(corpus) == 2
 
 
@@ -111,19 +147,63 @@ def test_rows_without_text_keep_an_empty_document():
     assert corpus.documents == ["", ""]
 
 
-def test_selecting_by_index_carries_both_channels():
-    """Slicing keeps every row's media and modality alongside its text."""
+def test_selecting_by_index_carries_all_per_row_channels():
+    """Slicing preserves every per-row channel, including list targets and empty slices."""
     corpus = Corpus(
         documents=["first", "second", "third"],
         media=["a.png", "b.png", "c.png"],
         modality=Modality.IMAGE,
+        topics=[0, 1, 2],
+        embeddings=np.arange(12, dtype=float).reshape(3, 4),
+        umap_embeddings=np.arange(6, dtype=float).reshape(3, 2),
+        y=[10, 20, 30],
+        timestamps=[3, 1, 2],
+        classes=["x", "y", "z"],
+        document_ids=np.array([0, 0, 1]),
     )
 
-    selected = corpus.get_corpus_by_indices([0, 2])
+    selected = corpus.get_corpus_by_indices([2, 0])
 
     assert selected.documents == ["first", "third"]
     assert selected.media == ["a.png", "c.png"]
     assert selected.modality == [Modality.IMAGE, Modality.IMAGE]
+    assert selected.topics.tolist() == [0, 2]
+    assert np.array_equal(selected.embeddings, corpus.embeddings[[0, 2]])
+    assert np.array_equal(selected.umap_embeddings, corpus.umap_embeddings[[0, 2]])
+    assert selected.y.tolist() == [10, 30]
+    assert selected.timestamps.tolist() == [3, 2]
+    assert selected.classes.tolist() == ["x", "z"]
+    assert selected.original_indices.tolist() == [0, 2]
+    assert selected.document_ids.tolist() == [0, 1]
+
+    empty = corpus.get_corpus_by_indices([])
+    assert len(empty) == 0
+    assert empty.embeddings.shape == (0, 4)
+    assert empty.umap_embeddings.shape == (0, 2)
+    assert len(empty.topics) == 0
+    assert len(empty.y) == 0
+
+
+def test_sort_by_timestamps_returns_new_sorted_corpus():
+    """Sorting by timestamp returns a sorted copy without mutating the original corpus."""
+    corpus = Corpus(
+        documents=["late", "early", "middle"],
+        media=["c.png", "a.png", "b.png"],
+        modality=Modality.IMAGE,
+        topics=[2, 0, 1],
+        timestamps=[30, 10, 20],
+        y=[20, 0, 10],
+    )
+
+    sorted_corpus = corpus.sort_by_timestamps()
+
+    assert sorted_corpus is not corpus
+    assert sorted_corpus.documents == ["early", "middle", "late"]
+    assert sorted_corpus.media == ["a.png", "b.png", "c.png"]
+    assert sorted_corpus.topics.tolist() == [0, 1, 2]
+    assert sorted_corpus.timestamps.tolist() == [10, 20, 30]
+    assert sorted_corpus.y.tolist() == [0, 10, 20]
+    assert corpus.documents == ["late", "early", "middle"]
 
 
 def test_selecting_by_topic_carries_both_channels():
@@ -138,32 +218,7 @@ def test_selecting_by_topic_carries_both_channels():
     selected = corpus.get_topic(0)
 
     assert selected.media == ["a.png", "c.png"]
-    assert selected.images == ["a.png", "c.png"]
-
-
-def test_combining_corpora_carries_both_channels():
-    """Zero-shot recombines two corpora and must not lose media."""
-    first = Corpus(
-        documents=["first"],
-        media=["a.png"],
-        modality=Modality.IMAGE,
-        topics=np.array([0]),
-        embeddings=np.zeros((1, 4)),
-        original_indices=[0],
-    )
-    second = Corpus(
-        documents=["second"],
-        media=["b.png"],
-        modality=Modality.IMAGE,
-        topics=np.array([1]),
-        embeddings=np.ones((1, 4)),
-        original_indices=[1],
-    )
-
-    combined = first + second
-
-    assert combined.media == ["a.png", "b.png"]
-    assert combined.modality == [Modality.IMAGE, Modality.IMAGE]
+    assert selected.modality == [Modality.IMAGE, Modality.IMAGE]
 
 
 def test_mismatched_channels_are_rejected_at_construction():
@@ -228,50 +283,12 @@ def test_selecting_by_topic_carries_document_ids():
     assert list(selected.document_ids) == [0, 1]
 
 
-def test_combining_corpora_carries_document_ids():
-    """Zero-shot splits a corpus and recombines it, which must not renumber the rows."""
-    first = Corpus(
-        documents=["first"], topics=np.array([0]), embeddings=np.zeros((1, 4)), original_indices=[0]
-    )
-    second = Corpus(
-        documents=["second"], topics=np.array([1]), embeddings=np.ones((1, 4)), original_indices=[1]
-    )
-
-    combined = first + second
-
-    assert len(combined.document_ids) == 2
-
-
 def test_mismatched_document_ids_are_rejected():
     """A grouping key that is not one-per-row would silently misalign every later zip."""
     corpus = Corpus(documents=["first", "second"])
 
     with pytest.raises(ValueError):
         corpus.document_ids = np.array([0])
-
-
-def test_recombining_a_split_corpus_keeps_documents_distinct():
-    """Zero-shot builds two corpora from one input and adds them back together.
-
-    Each defaults its own ids, so numbering them from scratch would make row 0 of each
-    half look like the same document. `original_indices` is what keeps them apart.
-    """
-    first = Corpus(
-        documents=["a", "c", "e"],
-        topics=np.array([0, 1, 0]),
-        embeddings=np.zeros((3, 4)),
-        original_indices=[0, 2, 4],
-    )
-    second = Corpus(
-        documents=["b", "d", "f"],
-        topics=np.array([1, 0, 1]),
-        embeddings=np.ones((3, 4)),
-        original_indices=[1, 3, 5],
-    )
-
-    combined = first + second
-
-    assert combined.nr_documents == 6
 
 
 def test_candidate_sampling_is_repeatable():
@@ -345,7 +362,7 @@ def test_media_arguments_concatenate():
 
     assert len(corpus) == 3
     assert corpus.modality == [Modality.IMAGE, Modality.IMAGE, Modality.VIDEO]
-    assert corpus.images == ["a.png", "b.png"]
+    assert corpus.media == ["a.png", "b.png", "c.mp4"]
 
 
 def test_documents_describe_a_single_media_set():

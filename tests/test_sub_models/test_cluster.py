@@ -38,9 +38,9 @@ def test_hdbscan_cluster_embeddings(cluster_model, samples, features, centers):
     model = BERTopic(hdbscan_model=cluster_model)
     corpus = Corpus(documents=documents, embeddings=embeddings)
     corpus.umap_embeddings = embeddings
-    corpus = model._cluster_embeddings(corpus)
+    topics = model._cluster_embeddings(corpus)
 
-    assert len(set(corpus.topics)) == centers
+    assert len(set(topics)) == centers
 
 
 @pytest.mark.parametrize("cluster_model", ["hdbscan", "kmeans"])
@@ -72,9 +72,9 @@ def test_custom_hdbscan_cluster_embeddings(cluster_model, samples, features, cen
     model = BERTopic(hdbscan_model=cluster_model)
     corpus = Corpus(documents=documents, embeddings=embeddings)
     corpus.umap_embeddings = embeddings
-    corpus = model._cluster_embeddings(corpus)
+    topics = model._cluster_embeddings(corpus)
 
-    assert len(set(corpus.topics)) == centers
+    assert len(set(topics)) == centers
 
 
 def test_transform_with_float64_embeddings(documents, document_embeddings):
