@@ -22,7 +22,8 @@ from bertopic._config import get_output
 import scipy.sparse as sp
 
 
-from collections import Counter
+from collections import Counter, deque
+from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
 from functools import wraps
@@ -73,6 +74,7 @@ from bertopic.representation import BaseRepresentation
 from bertopic.representation._base import TextConverter
 from bertopic._topics import Keywords, Media, Topics, TopicRepresentation, TopicHierarchy, TopicType
 from bertopic._corpus import Corpus, Modality
+from bertopic._history import to_json, track_edit
 from bertopic.cluster._utils import hdbscan_delegator, is_supported_hdbscan
 from bertopic._utils import (
     MyLogger,
@@ -299,11 +301,17 @@ class BERTopic:
         # Track topics complete with metadata
         self._topics: Topics = Topics()
         self._hierarchy: TopicHierarchy | None = None
+        self._snapshots: deque[tuple[str, dict[str, Any]]] = deque(maxlen=20)
 
         if verbose:
             logger.set_level("DEBUG")
         else:
             logger.set_level("WARNING")
+
+    @property
+    def history_(self) -> list[dict[str, Any]]:
+        """The recorded sequence of operations that produced the current topics."""
+        return deepcopy(self._topics.history)
 
     @property
     def hierarchy_(self) -> IntoDataFrame | None:
@@ -516,6 +524,10 @@ class BERTopic:
 
         # With zero-shot topics, probability will come from cosine similarity, and the HDBSCAN model will be removed
         zeroshot.update_probabilities(self, corpus, zeroshot_assignments)
+
+        self._snapshots.clear()
+        self._topics.history = []
+        self._topics.record("fit", {"nr_documents": len(corpus), "nr_topics": to_json(self.nr_topics)})
 
         return self._topics.predictions, self._topics.probabilities
 
@@ -822,6 +834,8 @@ class BERTopic:
 
         # A hierarchy made earlier describes topics that may no longer exist
         self._hierarchy = None
+        self._snapshots.clear()
+        self._topics.record("partial_fit", {"nr_documents": len(batch)})
 
         return self
 
@@ -999,6 +1013,7 @@ class BERTopic:
 
         return similar_topics, similarity
 
+    @track_edit
     def update_topics(
         self,
         docs: list[str],
@@ -1448,6 +1463,7 @@ class BERTopic:
 
         return _tree("." + "\n", root)
 
+    @track_edit
     def set_topic_labels(self, topic_labels: list[str] | dict[int, str]) -> None:
         """Set custom topic labels in your fitted BERTopic model.
 
@@ -1576,6 +1592,7 @@ class BERTopic:
 
         return topic_labels
 
+    @track_edit
     def merge_topics(
         self,
         docs: list[str],
@@ -1657,6 +1674,7 @@ class BERTopic:
         self._extract_representations(corpus, changed_topics=changed_topics)
         self._save_representative_docs(corpus)
 
+    @track_edit
     def split_topic(
         self,
         docs: list[str],
@@ -1751,6 +1769,7 @@ class BERTopic:
         self._save_representative_docs(corpus)
         return final_ids
 
+    @track_edit
     def delete_topics(self, topics_to_delete: list[int] | int) -> None:
         """Delete topics from the topic model.
 
@@ -1774,6 +1793,7 @@ class BERTopic:
         # A hierarchy made earlier describes topics that may no longer exist
         self._hierarchy = None
 
+    @track_edit
     def reduce_topics(
         self,
         docs: list[str],
@@ -1850,6 +1870,32 @@ class BERTopic:
         # corpus = zeroshot.update_probabilities(topic_model=self, corpus=corpus, zeroshot_docs=zeroshot_docs)
 
         return self
+
+    def undo(self) -> dict[str, Any]:
+        """Restore topics and vectorizer state from before the last edit.
+
+        Up to 20 lightweight snapshots are kept in memory and never saved to disk.
+        The reverted step stays in `history_` alongside an `"undo"` entry so the
+        full trajectory remains visible.
+
+        Returns:
+            The recorded `"undo"` history entry naming the reverted action.
+
+        Examples:
+        ```python
+        topic_model.merge_topics(docs, [0, 1])
+        topic_model.undo()
+        ```
+        """
+        check_is_fitted(self)
+        if not self._snapshots:
+            raise ValueError("Nothing to undo.")
+
+        action, state = self._snapshots.pop()
+        history = self._topics.history
+        vars(self).update(state)
+        self._topics.history = history
+        return deepcopy(self._topics.record("undo", {"reverted": action}))
 
     @wraps(plotting.visualize_topics)
     def visualize_topics(
@@ -2258,13 +2304,15 @@ class BERTopic:
                 # set to a value higher than 1
                 self.vectorizer_model.stop_words_ = None
 
+                # Keep in-memory undo snapshots out of pickled files so saves stay lean
+                snapshots, embedding_model = self._snapshots, self.embedding_model
+                self._snapshots = deque(maxlen=snapshots.maxlen)
                 if not save_embedding_model:
-                    embedding_model = self.embedding_model
                     self.embedding_model = None
+                try:
                     joblib.dump(self, file)
-                    self.embedding_model = embedding_model
-                else:
-                    joblib.dump(self, file)
+                finally:
+                    self._snapshots, self.embedding_model = snapshots, embedding_model
         elif serialization == "safetensors" or serialization == "pytorch":
             # Directory
             save_directory = Path(path)
@@ -2441,6 +2489,10 @@ class BERTopic:
             verbose = any(m.verbose for m in models)
             merged_model.embedding_model = select_backend(embedding_model, verbose=verbose)
 
+        merged_model._topics.history = []
+        merged_model._topics.record(
+            "merge_models", {"nr_models": len(models), "min_similarity": float(min_similarity)}
+        )
         return merged_model
 
     def push_to_hf_hub(

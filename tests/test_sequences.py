@@ -114,6 +114,11 @@ def split_a_topic(topic_model, documents, embeddings):
     return topic_model
 
 
+def undo_last_step(topic_model, documents, embeddings):
+    topic_model.undo()
+    return topic_model
+
+
 @pytest.mark.parametrize(
     ("model", "steps"),
     [
@@ -176,6 +181,11 @@ def split_a_topic(topic_model, documents, embeddings):
             "kmeans_pca_topic_model",
             [delete_a_topic, split_a_topic],
             id="delete, then split without outliers",
+        ),
+        pytest.param(
+            "base_topic_model",
+            [merge_two_topics, split_a_topic, undo_last_step, undo_last_step],
+            id="merge, split, then undo twice",
         ),
     ],
 )

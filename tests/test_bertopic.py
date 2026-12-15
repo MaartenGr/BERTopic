@@ -437,3 +437,192 @@ def test_split_topic_validates_inputs():
         model.split_topic(docs, topic=0)
 
     assert model.topics_ == before
+
+
+def test_history_and_undo_track_every_edit_and_restore_state():
+    """Every edit appends a JSON-safe trajectory entry, and undos restore topics and vectorizer state."""
+    import json
+
+    from bertopic.cluster import BaseCluster
+    from bertopic.dimensionality import BaseDimensionalityReduction
+
+    docs, topics, embeddings = _mixed_topic_corpus()
+    model = BERTopic(umap_model=BaseDimensionalityReduction(), hdbscan_model=BaseCluster())
+    model.fit(docs, embeddings=embeddings, y=topics)
+
+    assert len(model.history_) == 1
+    assert model.history_[0] == {
+        "action": "fit",
+        "params": {"nr_documents": len(docs), "nr_topics": None},
+        "nr_topics": 2,
+        "nr_outliers": 2,
+    }
+    with pytest.raises(ValueError, match="Nothing to undo"):
+        model.undo()
+
+    # Mutating the returned history list must not alter the model's stored trajectory
+    snapshot_copy = model.history_
+    snapshot_copy.append({"action": "tampered"})
+    assert len(model.history_) == 1
+
+    # Chain every edit type and record key state before each step
+    model.set_topic_labels({0: "Mixed", 1: "Garden"})
+    new_ids = model.split_topic(docs, topic=0, nr_topics=2, embeddings=embeddings)
+    before_ngram_width = model.c_tf_idf_.shape[1]
+    model.update_topics(docs, n_gram_range=(1, 2), top_n_words=5)
+    assert model.c_tf_idf_.shape[1] > before_ngram_width
+    assert model.top_n_words == 5
+    idf_before_merge = model.ctfidf_model._idf_diag.toarray().copy()
+    model.merge_topics(docs, new_ids)
+    model.delete_topics([1])
+    model.reduce_topics(docs, nr_topics=2)
+
+    actions = [entry["action"] for entry in model.history_]
+    assert actions == [
+        "fit",
+        "set_topic_labels",
+        "split_topic",
+        "update_topics",
+        "merge_topics",
+        "delete_topics",
+        "reduce_topics",
+    ]
+    assert json.loads(json.dumps(model.history_)) == model.history_
+    assert model.history_[2]["params"]["new_topics"] == new_ids
+    assert model.history_[2]["nr_topics"] == 3
+    assert model.history_[5]["nr_topics"] == 1
+    assert model.history_[5]["nr_outliers"] > 2
+
+    # Undo every edit in reverse order and check restored invariants at each step
+    assert model.undo()["params"]["reverted"] == "reduce_topics"
+    assert model.undo()["params"]["reverted"] == "delete_topics"
+    assert len(model.topic_sizes_) == 3
+    assert model.undo()["params"]["reverted"] == "merge_topics"
+    assert len(model.topic_sizes_) == 4
+    assert np.array_equal(model.ctfidf_model._idf_diag.toarray(), idf_before_merge)
+    assert model.undo()["params"]["reverted"] == "update_topics"
+    assert model.top_n_words == 10
+    assert model.c_tf_idf_.shape[1] == before_ngram_width
+    # Restored vectorizer_model and ctfidf_model stay compatible with restored c_tf_idf_
+    distr, _ = model.approximate_distribution(docs)
+    assert distr.shape == (len(docs), 3)
+
+    assert model.undo()["params"]["reverted"] == "split_topic"
+    assert model.custom_labels_ is not None
+    assert "Mixed" in model.custom_labels_
+    assert model.undo()["params"]["reverted"] == "set_topic_labels"
+    assert model.custom_labels_ is None
+    assert model.topics_ == topics
+    model._topics.check()
+
+    with pytest.raises(ValueError, match="Nothing to undo"):
+        model.undo()
+    assert [entry["action"] for entry in model.history_[-6:]] == ["undo"] * 6
+
+    # Reassigning rows records only the moved count, and refitting resets history and snapshots
+    moved = list(model.topics_)
+    moved[0] = 1
+    model.update_topics(docs, topics=np.array(moved))
+    assert model.history_[-1]["params"] == {"moved_documents": 1}
+    model.fit(docs, embeddings=embeddings, y=topics)
+    assert [entry["action"] for entry in model.history_] == ["fit"]
+    with pytest.raises(ValueError, match="Nothing to undo"):
+        model.undo()
+
+
+def test_undo_skips_heavy_models_and_rolls_back_failed_edits():
+    """Snapshotting never deepcopies heavy models or vectorizers, and failed edits roll back cleanly."""
+    from sklearn.feature_extraction.text import CountVectorizer
+
+    from bertopic.backend import BaseEmbedder
+    from bertopic.cluster import BaseCluster
+    from bertopic.dimensionality import BaseDimensionalityReduction
+    from bertopic.representation import BaseRepresentation
+
+    class NoDeepcopyEmbedder(BaseEmbedder):
+        def __deepcopy__(self, memo):
+            raise AssertionError("embedding_model must not be deepcopied")
+
+    class NoDeepcopyUMAP(BaseDimensionalityReduction):
+        def __deepcopy__(self, memo):
+            raise AssertionError("umap_model must not be deepcopied")
+
+    class NoDeepcopyCluster(BaseCluster):
+        def __deepcopy__(self, memo):
+            raise AssertionError("hdbscan_model must not be deepcopied")
+
+    class NoDeepcopyVectorizer(CountVectorizer):
+        def __deepcopy__(self, memo):
+            raise AssertionError("vectorizer_model must not be deepcopied")
+
+    class FailingRepresentation(BaseRepresentation):
+        def extract_topics(self, topic_model, corpus, topic_representations, c_tf_idf):
+            raise RuntimeError("boom")
+
+    docs, topics, embeddings = _mixed_topic_corpus()
+    model = BERTopic(
+        embedding_model=NoDeepcopyEmbedder(),
+        umap_model=NoDeepcopyUMAP(),
+        hdbscan_model=NoDeepcopyCluster(),
+        vectorizer_model=NoDeepcopyVectorizer(),
+    )
+    model.fit(docs, embeddings=embeddings, y=topics)
+    probs = np.full((len(docs), 3), 1 / 3)
+    model._topics.probabilities = probs
+
+    model.set_topic_labels({0: "Mixed"})
+    assert model._snapshots[-1][1]["_topics"].probabilities is probs
+    model.undo()
+    assert model.probabilities_ is probs
+
+    model.merge_topics(docs, [0, 1])
+    assert model.probabilities_.shape == (len(docs), 2)
+    model.undo()
+    assert model.topics_ == topics
+    assert model.probabilities_ is probs
+
+    # A failing edit must roll back state and leave history and undo stack untouched
+    history_before = model.history_
+    rep_before = model.representation_model
+    with pytest.raises(RuntimeError, match="boom"):
+        model.update_topics(docs, top_n_words=5, representation_model=FailingRepresentation())
+
+    assert model.topics_ == topics
+    assert model.top_n_words == 10
+    assert model.representation_model is rep_before
+    assert model.history_ == history_before
+    with pytest.raises(ValueError, match="Nothing to undo"):
+        model.undo()
+
+
+@pytest.mark.parametrize("serialization", ["pickle", "safetensors"])
+def test_history_persists_across_saves_without_undo_snapshots(serialization, tmp_path):
+    """Saved models preserve `history_` while leaving in-memory undo snapshots out of disk files."""
+    from bertopic.cluster import BaseCluster
+    from bertopic.dimensionality import BaseDimensionalityReduction
+
+    docs, topics, embeddings = _mixed_topic_corpus()
+    model = BERTopic(umap_model=BaseDimensionalityReduction(), hdbscan_model=BaseCluster())
+    model.fit(docs, embeddings=embeddings, y=topics)
+    model.set_topic_labels({0: "Mixed"})
+    model.delete_topics([1])
+
+    target = tmp_path / f"model_{serialization}"
+    save_kwargs = {"save_embedding_model": False}
+    if serialization == "safetensors":
+        save_kwargs["save_ctfidf"] = True
+    model.save(target, serialization=serialization, **save_kwargs)
+
+    # Saving must leave the live model's undo stack intact
+    expected_history = model.history_
+    model.undo()
+    assert len(model.topic_sizes_) == 3
+
+    loaded = BERTopic.load(target)
+    assert loaded.history_ == expected_history
+    with pytest.raises(ValueError, match="Nothing to undo"):
+        loaded.undo()
+
+    # A loaded model can still record and undo subsequent edits
+    loaded.set_topic_labels({0: "Renamed"})
+    assert loaded.undo()["params"]["reverted"] == "set_topic_labels"
