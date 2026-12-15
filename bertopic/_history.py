@@ -79,6 +79,8 @@ def track_edit(method):
             )
         if method.__name__ == "split_topic":
             params["new_topics"] = list(result)
+        elif method.__name__ == "sort_topics":
+            params["renumbered"] = sum(old != new for old, new in result.items())
 
         self._snapshots.append((method.__name__, state))
         self._topics.record(method.__name__, params)

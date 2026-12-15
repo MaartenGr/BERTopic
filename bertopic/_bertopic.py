@@ -1602,6 +1602,7 @@ class BERTopic:
         audio: list | None = None,
         video: list | None = None,
         code: list[str] | None = None,
+        renumber: bool = True,
     ) -> None:
         """Merge multiple topics into a single topic.
 
@@ -1619,6 +1620,9 @@ class BERTopic:
             video: A list of paths to the video used when calling either
                    `fit` or `fit_transform`.
             code: The source code used when calling either `fit` or `fit_transform`.
+            renumber: Whether to renumber topics by frequency after merging. Set to
+                      `False` to keep untouched topic IDs in place; each merged group
+                      keeps its first listed ID.
 
         Examples:
         If you want to merge topics 1, 2, and 3:
@@ -1667,8 +1671,8 @@ class BERTopic:
             embeddings=doc_embeddings,
         )
 
-        # Merge topics (updates topic IDs and cumulative mapping) and sort by frequency
-        changed_topics = self._merge_and_sort(mapping)
+        # Merge topics (updates topic IDs and cumulative mapping) and optionally sort by frequency
+        changed_topics = self._merge_and_sort(mapping, renumber=renumber)
 
         # Recalculate c-TF-IDF globally and rerun representation models only on merged topics
         self._extract_representations(corpus, changed_topics=changed_topics)
@@ -1686,12 +1690,14 @@ class BERTopic:
         audio: list | None = None,
         video: list | None = None,
         code: list[str] | None = None,
+        renumber: bool = True,
     ) -> list[int]:
         """Split a single topic into multiple sub-topics.
 
         Clusters the L2-normalized document embeddings of `topic` with K-Means, replaces
-        `topic` with the resulting sub-topics, renumbers topics by frequency, recomputes
-        c-TF-IDF globally, and reruns representation models only on the new sub-topics.
+        `topic` with the resulting sub-topics, optionally renumbers topics by frequency,
+        recomputes c-TF-IDF globally, and reruns representation models only on the new
+        sub-topics.
 
         Arguments:
             docs: The documents used when calling `fit` or `fit_transform`.
@@ -1703,9 +1709,12 @@ class BERTopic:
             audio: Audio paths used when calling `fit` or `fit_transform`.
             video: Video paths used when calling `fit` or `fit_transform`.
             code: Source code used when calling `fit` or `fit_transform`.
+            renumber: Whether to renumber topics by frequency after splitting. Set to
+                      `False` to keep untouched topic IDs in place and give the new
+                      sub-topics fresh IDs above the current maximum.
 
         Returns:
-            The final frequency-sorted topic IDs of the newly created sub-topics.
+            The sorted topic IDs of the newly created sub-topics.
 
         Examples:
         ```python
@@ -1759,10 +1768,11 @@ class BERTopic:
         for row_index, sub_label in zip(member_indices, sub_labels):
             predictions[row_index] = new_ids[int(sub_label)]
 
-        # Update Topics, renumber by frequency, and rerun representation models only on new sub-topics
+        # Update Topics, optionally renumber by frequency, and rerun representation models on new sub-topics
         self._topics.assign(predictions, probabilities=None)
         split_topics = [self._topics[topic_id] for topic_id in new_ids if topic_id in self._topics.topics]
-        self._topics.sort_by_frequency()
+        if renumber:
+            self._topics.sort_by_frequency()
         final_ids = sorted(topic_obj.id for topic_obj in split_topics)
 
         self._extract_representations(corpus, changed_topics=set(final_ids))
@@ -1770,14 +1780,17 @@ class BERTopic:
         return final_ids
 
     @track_edit
-    def delete_topics(self, topics_to_delete: list[int] | int) -> None:
+    def delete_topics(self, topics_to_delete: list[int] | int, *, renumber: bool = True) -> None:
         """Delete topics from the topic model.
 
         The deleted topics will be mapped to -1 (outlier topic). Document predictions
-        for deleted topics become -1. Remaining topics are renumbered by frequency.
+        for deleted topics become -1. Remaining topics are renumbered by frequency
+        unless `renumber=False`.
 
         Arguments:
             topics_to_delete: List of topic IDs to delete or a single topic ID.
+            renumber: Whether to renumber remaining topics by frequency after deleting.
+                      Set to `False` to keep their existing IDs in place.
 
         Examples:
         ```python
@@ -1788,10 +1801,37 @@ class BERTopic:
         check_is_fitted(self)
 
         self._topics.delete(topics_to_delete)
-        self._topics.sort_by_frequency()
+        if renumber:
+            self._topics.sort_by_frequency()
 
         # A hierarchy made earlier describes topics that may no longer exist
         self._hierarchy = None
+
+    @track_edit
+    def sort_topics(self) -> dict[int, int]:
+        """Renumber topics by descending frequency and return the old-to-new ID mapping.
+
+        The outlier topic stays at -1, zero-shot topics stay first in their current
+        order, and normal topics are numbered consecutively from largest to smallest.
+        Each topic keeps its representations, custom label, and embedding.
+
+        Returns:
+            A mapping from each previous topic ID to its new topic ID.
+
+        Examples:
+        ```python
+        topic_model.delete_topics([2], renumber=False)
+        topic_model.set_topic_labels({0: "Space", 1: "Sports", 3: "Cooking"})
+        mapping = topic_model.sort_topics()
+        ```
+        """
+        check_is_fitted(self)
+        before = {topic.id: topic for topic in self._topics}
+        self._topics.sort_by_frequency()
+
+        # A hierarchy made earlier uses the previous topic IDs
+        self._hierarchy = None
+        return {old_id: topic.id for old_id, topic in before.items()}
 
     @track_edit
     def reduce_topics(
@@ -3172,8 +3212,8 @@ class BERTopic:
 
         return topic_representations
 
-    def _merge_and_sort(self, mapping: dict[int, int]) -> set[int]:
-        """Merge topics according to `mapping`, sort by frequency, and return final IDs of changed topics."""
+    def _merge_and_sort(self, mapping: dict[int, int], renumber: bool = True) -> set[int]:
+        """Merge topics according to `mapping`, optionally sort by frequency, and return changed IDs."""
         counts = Counter(mapping.values())
         merged_targets = {
             new_id
@@ -3182,7 +3222,8 @@ class BERTopic:
         }
         self._topics.merge(mapping)
         changed = [self._topics[topic_id] for topic_id in merged_targets]
-        self._topics.sort_by_frequency()
+        if renumber:
+            self._topics.sort_by_frequency()
         return {topic.id for topic in changed}
 
     def _reduce_topics(self, corpus: Corpus, use_ctfidf: bool = False, update_all: bool = False) -> None:

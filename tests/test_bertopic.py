@@ -626,3 +626,144 @@ def test_history_persists_across_saves_without_undo_snapshots(serialization, tmp
     # A loaded model can still record and undo subsequent edits
     loaded.set_topic_labels({0: "Renamed"})
     assert loaded.undo()["params"]["reverted"] == "set_topic_labels"
+
+
+def _four_topic_corpus():
+    """Extend `_mixed_topic_corpus` with two smaller topics so edits can leave interior ID gaps."""
+    docs, topics, embeddings = _mixed_topic_corpus()
+    extra_groups = [
+        (
+            2,
+            ["guitar piano melody chord", "violin drums concert song", "singer album chorus rhythm"],
+            [[0.0, 0.0, 0.0, 1.0]] * 3,
+        ),
+        (
+            3,
+            ["pasta garlic olive recipe", "bread flour oven baking"],
+            [[0.5, 0.5, 0.5, 0.0]] * 2,
+        ),
+    ]
+    extra_vectors = []
+    for topic_id, topic_docs, vectors in extra_groups:
+        docs.extend(topic_docs)
+        topics.extend([topic_id] * len(topic_docs))
+        extra_vectors.extend(vectors)
+    return docs, topics, np.vstack([embeddings, np.array(extra_vectors, dtype=float)])
+
+
+def test_edits_without_renumbering_keep_other_topic_ids():
+    """Passing `renumber=False` keeps untouched topic IDs and custom labels across chained edits."""
+    from bertopic.cluster import BaseCluster
+    from bertopic.dimensionality import BaseDimensionalityReduction
+
+    for method in (BERTopic.merge_topics, BERTopic.split_topic, BERTopic.delete_topics):
+        parameter = inspect.signature(method, follow_wrapped=False).parameters["renumber"]
+        assert parameter.kind is inspect.Parameter.KEYWORD_ONLY
+        assert parameter.default is True
+
+    docs, topics, embeddings = _four_topic_corpus()
+    model = BERTopic(umap_model=BaseDimensionalityReduction(), hdbscan_model=BaseCluster())
+    model.fit(docs, embeddings=embeddings, y=topics)
+    model.set_topic_labels({0: "Mixed", 1: "Garden", 2: "Music", 3: "Cooking"})
+
+    # Deleting an interior topic leaves a gap instead of shifting topic 3 down
+    model.delete_topics([2], renumber=False)
+    model._topics.check()
+    assert model._topics.topic_ids() == [-1, 0, 1, 3]
+    assert model._topics[3].custom_label == "Cooking"
+    assert model.history_[-1]["params"] == {"topics_to_delete": [2], "renumber": False}
+
+    # Splitting topic 0 assigns fresh IDs above the current maximum and leaves 1 and 3 in place
+    new_ids = model.split_topic(docs, topic=0, nr_topics=2, embeddings=embeddings, renumber=False)
+    model._topics.check()
+    assert new_ids == [4, 5]
+    assert model._topics.topic_ids() == [-1, 1, 3, 4, 5]
+    assert model._topics[1].custom_label == "Garden"
+    assert model._topics[3].custom_label == "Cooking"
+    assert model.history_[-1]["params"] == {
+        "topic": 0,
+        "nr_topics": 2,
+        "renumber": False,
+        "new_topics": [4, 5],
+    }
+
+    # Merging 4 into 3 makes topic 3 larger than topic 1 (5 vs 4 docs), yet IDs do not shift
+    model.merge_topics(docs, [3, 4], renumber=False)
+    model._topics.check()
+    assert model._topics.topic_ids() == [-1, 1, 3, 5]
+    assert model.topic_sizes_[3] == 5
+    assert model.topic_sizes_[1] == 4
+    assert model._topics[1].custom_label == "Garden"
+    assert model.history_[-1]["params"] == {"topics_to_merge": [3, 4], "renumber": False}
+
+    # Splitting -1 without renumbering removes -1 and keeps existing topic IDs unchanged
+    outlier_ids = model.split_topic(docs, topic=-1, nr_topics=2, embeddings=embeddings, renumber=False)
+    model._topics.check()
+    assert outlier_ids == [6, 7]
+    assert model._topics.topic_ids() == [1, 3, 5, 6, 7]
+    assert model._topics[1].custom_label == "Garden"
+
+
+def test_sort_topics_compacts_ids_moves_labels_and_supports_undo():
+    """`sort_topics` orders topics by size, keeps labels and probabilities aligned, and can be undone."""
+    from bertopic._topics import TopicType
+    from bertopic.cluster import BaseCluster
+    from bertopic.dimensionality import BaseDimensionalityReduction
+
+    with pytest.raises(ValueError):
+        BERTopic().sort_topics()
+
+    docs, topics, embeddings = _four_topic_corpus()
+    model = BERTopic(umap_model=BaseDimensionalityReduction(), hdbscan_model=BaseCluster())
+    model.fit(docs, embeddings=embeddings, y=topics)
+
+    # Leave an interior gap at 1 and invert sizes so topic 2 (7 docs) outgrows topic 0 (2 docs)
+    model.delete_topics([1, 3], renumber=False)
+    moved = list(model.topics_)
+    for row_index in [index for index, topic_id in enumerate(moved) if topic_id == 0][:4]:
+        moved[row_index] = 2
+    model.update_topics(docs, topics=moved, embeddings=embeddings)
+    assert model._topics.topic_ids() == [-1, 0, 2]
+    assert model.topic_sizes_ == {-1: 8, 0: 2, 2: 7}
+
+    probs = np.tile(np.array([0.1, 0.2, 0.7]), (len(docs), 1))
+    model._topics.probabilities = probs
+    model.set_topic_labels({-1: "Noise", 0: "Small", 2: "Large"})
+    model.hierarchical_topics(docs)
+    assert model._hierarchy is not None
+
+    mapping = model.sort_topics()
+    model._topics.check()
+    assert mapping == {-1: -1, 0: 1, 2: 0}
+    assert model._topics.topic_ids() == [-1, 0, 1]
+    assert model.topic_sizes_ == {-1: 8, 0: 7, 1: 2}
+    assert model._topics[-1].custom_label == "Noise"
+    assert model._topics[0].custom_label == "Large"
+    assert model._topics[1].custom_label == "Small"
+    assert np.allclose(model.probabilities_[0], [0.1, 0.7, 0.2])
+    assert model._topics.get_mappings() == {-1: -1, 0: 1, 1: -1, 2: 0, 3: -1}
+    assert model._hierarchy is None
+    assert model.history_[-1] == {
+        "action": "sort_topics",
+        "params": {"renumbered": 2},
+        "nr_topics": 2,
+        "nr_outliers": 8,
+    }
+
+    # Undoing restores the gapped IDs, labels, probability column order, and hierarchy
+    assert model.undo()["params"] == {"reverted": "sort_topics"}
+    model._topics.check()
+    assert model._topics.topic_ids() == [-1, 0, 2]
+    assert model._topics[0].custom_label == "Small"
+    assert model._topics[2].custom_label == "Large"
+    assert np.allclose(model.probabilities_[0], [0.1, 0.2, 0.7])
+    assert model._hierarchy is not None
+
+    # Zero-shot topics stay ahead of larger normal topics, and a second sort is a no-op
+    model._topics[0].topic_type = TopicType.ZERO_SHOT
+    model._topics[0].zeroshot_label = "Seed"
+    assert model.sort_topics() == {-1: -1, 0: 0, 2: 1}
+    assert model.history_[-1]["params"] == {"renumbered": 1}
+    assert model.sort_topics() == {-1: -1, 0: 0, 1: 1}
+    assert model.history_[-1]["params"] == {"renumbered": 0}
+    model._topics.check()
