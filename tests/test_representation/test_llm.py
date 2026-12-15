@@ -467,7 +467,7 @@ def test_update_topics_calls_the_llm_only_for_changed_topics(stand_in_clients):
         assert len(llm.prompts) == before + 5
 
 
-def test_split_topic_calls_the_llm_only_for_the_new_topics(stand_in_clients):
+def test_split_topics_calls_the_llm_only_for_the_new_topics(stand_in_clients):
     """Splitting a topic prompts the LLM only for the newly created sub-topics."""
     import numpy as np
 
@@ -510,7 +510,7 @@ def test_split_topic_calls_the_llm_only_for_the_new_topics(stand_in_clients):
     assert len(llm.prompts) == 2
     untouched_label = _topic_labels(model)[1]
 
-    new_ids = model.split_topic(docs, topic=0, nr_topics=2, embeddings=embeddings)
+    new_ids = model.split_topics(docs, topics_to_split=0, nr_topics=2, embeddings=embeddings)
     assert len(llm.prompts) == 4
     labels = _topic_labels(model)
     assert {labels[topic_id] for topic_id in new_ids} == {"LLM 2", "LLM 3"}

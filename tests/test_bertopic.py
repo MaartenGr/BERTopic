@@ -343,7 +343,7 @@ def _mixed_topic_corpus():
     return docs, topics, np.array(embeddings, dtype=float)
 
 
-def test_split_topic_separates_a_mixed_topic():
+def test_split_topics_separates_a_mixed_topic():
     """Splitting a mixed topic creates distinct sub-topics with real centroids and passes every rule."""
     from bertopic.cluster import BaseCluster
     from bertopic.dimensionality import BaseDimensionalityReduction
@@ -352,7 +352,7 @@ def test_split_topic_separates_a_mixed_topic():
     model = BERTopic(umap_model=BaseDimensionalityReduction(), hdbscan_model=BaseCluster())
     model.fit(docs, embeddings=embeddings, y=topics)
 
-    new_ids = model.split_topic(docs, topic=0, nr_topics=2, embeddings=embeddings)
+    new_ids = model.split_topics(docs, topics_to_split=0, nr_topics=2, embeddings=embeddings)
     model._topics.check()
 
     assert len(new_ids) == 2
@@ -373,14 +373,14 @@ def test_split_topic_separates_a_mixed_topic():
     assert list(predicted) == [space_id, hockey_id]
 
     # Splitting -1 turns outliers into normal topics and removes -1
-    outlier_split = model.split_topic(docs, topic=-1, nr_topics=2, embeddings=embeddings)
+    outlier_split = model.split_topics(docs, topics_to_split=-1, nr_topics=2, embeddings=embeddings)
     model._topics.check()
     assert len(outlier_split) == 2
     assert -1 not in model.topic_sizes_
 
 
-def test_split_topic_without_embeddings_embeds_only_that_topic():
-    """Without precomputed embeddings, `split_topic` embeds only the documents of the split topic."""
+def test_split_topics_without_embeddings_embeds_only_that_topic():
+    """Without precomputed embeddings, `split_topics` embeds only the documents of the split topic."""
     from bertopic.backend import BaseEmbedder
     from bertopic.cluster import BaseCluster
     from bertopic.dimensionality import BaseDimensionalityReduction
@@ -403,7 +403,7 @@ def test_split_topic_without_embeddings_embeds_only_that_topic():
     model.fit(docs, embeddings=embeddings, y=topics)
     embedder.batch_sizes.clear()
 
-    new_ids = model.split_topic(docs, topic=0, nr_topics=2)
+    new_ids = model.split_topics(docs, topics_to_split=0, nr_topics=2)
     model._topics.check()
 
     assert embedder.batch_sizes == [6]
@@ -413,7 +413,7 @@ def test_split_topic_without_embeddings_embeds_only_that_topic():
     assert model.topics_[2] != model.topics_[5]
 
 
-def test_split_topic_validates_inputs():
+def test_split_topics_validates_inputs():
     """Invalid split requests raise clear ValueErrors without mutating the model."""
     from bertopic.cluster import BaseCluster
     from bertopic.dimensionality import BaseDimensionalityReduction
@@ -424,17 +424,17 @@ def test_split_topic_validates_inputs():
     before = list(model.topics_)
 
     with pytest.raises(ValueError, match="does not exist"):
-        model.split_topic(docs, topic=99, embeddings=embeddings)
+        model.split_topics(docs, topics_to_split=99, embeddings=embeddings)
     with pytest.raises(ValueError, match="nr_topics"):
-        model.split_topic(docs, topic=0, nr_topics=1, embeddings=embeddings)
+        model.split_topics(docs, topics_to_split=0, nr_topics=1, embeddings=embeddings)
     with pytest.raises(ValueError, match="nr_topics"):
-        model.split_topic(docs, topic=0, nr_topics=True, embeddings=embeddings)
+        model.split_topics(docs, topics_to_split=0, nr_topics=True, embeddings=embeddings)
     with pytest.raises(ValueError, match="cannot be split"):
-        model.split_topic(docs, topic=-1, nr_topics=3, embeddings=embeddings)
+        model.split_topics(docs, topics_to_split=-1, nr_topics=3, embeddings=embeddings)
     with pytest.raises(ValueError, match="match"):
-        model.split_topic(docs[:-1], topic=0, embeddings=embeddings[:-1])
+        model.split_topics(docs[:-1], topics_to_split=0, embeddings=embeddings[:-1])
     with pytest.raises(ValueError, match="embedding"):
-        model.split_topic(docs, topic=0)
+        model.split_topics(docs, topics_to_split=0)
 
     assert model.topics_ == before
 
@@ -467,7 +467,7 @@ def test_history_and_undo_track_every_edit_and_restore_state():
 
     # Chain every edit type and record key state before each step
     model.set_topic_labels({0: "Mixed", 1: "Garden"})
-    new_ids = model.split_topic(docs, topic=0, nr_topics=2, embeddings=embeddings)
+    new_ids = model.split_topics(docs, topics_to_split=0, nr_topics=2, embeddings=embeddings)
     before_ngram_width = model.c_tf_idf_.shape[1]
     model.update_topics(docs, n_gram_range=(1, 2), top_n_words=5)
     assert model.c_tf_idf_.shape[1] > before_ngram_width
@@ -481,7 +481,7 @@ def test_history_and_undo_track_every_edit_and_restore_state():
     assert actions == [
         "fit",
         "set_topic_labels",
-        "split_topic",
+        "split_topics",
         "update_topics",
         "merge_topics",
         "delete_topics",
@@ -507,7 +507,7 @@ def test_history_and_undo_track_every_edit_and_restore_state():
     distr, _ = model.approximate_distribution(docs)
     assert distr.shape == (len(docs), 3)
 
-    assert model.undo()["params"]["reverted"] == "split_topic"
+    assert model.undo()["params"]["reverted"] == "split_topics"
     assert model.custom_labels_ is not None
     assert "Mixed" in model.custom_labels_
     assert model.undo()["params"]["reverted"] == "set_topic_labels"
@@ -656,7 +656,7 @@ def test_edits_without_renumbering_keep_other_topic_ids():
     from bertopic.cluster import BaseCluster
     from bertopic.dimensionality import BaseDimensionalityReduction
 
-    for method in (BERTopic.merge_topics, BERTopic.split_topic, BERTopic.delete_topics):
+    for method in (BERTopic.merge_topics, BERTopic.split_topics, BERTopic.delete_topics):
         parameter = inspect.signature(method, follow_wrapped=False).parameters["renumber"]
         assert parameter.kind is inspect.Parameter.KEYWORD_ONLY
         assert parameter.default is True
@@ -674,14 +674,14 @@ def test_edits_without_renumbering_keep_other_topic_ids():
     assert model.history_[-1]["params"] == {"topics_to_delete": [2], "renumber": False}
 
     # Splitting topic 0 assigns fresh IDs above the current maximum and leaves 1 and 3 in place
-    new_ids = model.split_topic(docs, topic=0, nr_topics=2, embeddings=embeddings, renumber=False)
+    new_ids = model.split_topics(docs, topics_to_split=0, nr_topics=2, embeddings=embeddings, renumber=False)
     model._topics.check()
     assert new_ids == [4, 5]
     assert model._topics.topic_ids() == [-1, 1, 3, 4, 5]
     assert model._topics[1].custom_label == "Garden"
     assert model._topics[3].custom_label == "Cooking"
     assert model.history_[-1]["params"] == {
-        "topic": 0,
+        "topics_to_split": 0,
         "nr_topics": 2,
         "renumber": False,
         "new_topics": [4, 5],
@@ -697,7 +697,9 @@ def test_edits_without_renumbering_keep_other_topic_ids():
     assert model.history_[-1]["params"] == {"topics_to_merge": [3, 4], "renumber": False}
 
     # Splitting -1 without renumbering removes -1 and keeps existing topic IDs unchanged
-    outlier_ids = model.split_topic(docs, topic=-1, nr_topics=2, embeddings=embeddings, renumber=False)
+    outlier_ids = model.split_topics(
+        docs, topics_to_split=-1, nr_topics=2, embeddings=embeddings, renumber=False
+    )
     model._topics.check()
     assert outlier_ids == [6, 7]
     assert model._topics.topic_ids() == [1, 3, 5, 6, 7]
@@ -767,3 +769,224 @@ def test_sort_topics_compacts_ids_moves_labels_and_supports_undo():
     assert model.sort_topics() == {-1: -1, 0: 0, 1: 1}
     assert model.history_[-1]["params"] == {"renumbered": 0}
     model._topics.check()
+
+
+def test_split_topics_batch_splits_in_one_pass(monkeypatch):
+    """Passing a dict to `split_topics` splits every topic in one c-TF-IDF pass and records JSON history."""
+    import json
+
+    from bertopic.backend import BaseEmbedder
+
+    docs, topics, embeddings = _four_topic_corpus()
+    embeddings = embeddings.copy()
+    embeddings[10:12] = [0.0, 0.0, -1.0, 0.0]
+    lookup = dict(zip(docs, embeddings))
+
+    class RecordingEmbedder(BaseEmbedder):
+        def __init__(self):
+            self.batch_sizes = []
+
+        def embed(self, documents, verbose=False):
+            self.batch_sizes.append(len(documents))
+            return np.array([lookup[doc] for doc in documents], dtype=float)
+
+    embedder = RecordingEmbedder()
+    model = BERTopic(
+        embedding_model=embedder, umap_model=BaseDimensionalityReduction(), hdbscan_model=BaseCluster()
+    )
+    model.fit(docs, embeddings=embeddings, y=topics)
+    model.set_topic_labels({2: "Music", 3: "Cooking"})
+    embedder.batch_sizes.clear()
+
+    # Invalid batch inputs fail before embedding or mutating the model
+    before_topics = list(model.topics_)
+    before_history = len(model.history_)
+    invalid_requests = [
+        ({}, "empty"),
+        ({0: 2, 99: 2}, "does not exist"),
+        ({True: 2}, "does not exist"),
+        ({"0": 2}, "does not exist"),
+        ([0, 1], "does not exist"),
+        (True, "does not exist"),
+        ({0: 2, 1: 1}, "nr_topics"),
+        ({0: 2, 1: True}, "nr_topics"),
+        ({0: 2, 3: 5}, "cannot be split"),
+    ]
+    for request_arg, pattern in invalid_requests:
+        with pytest.raises(ValueError, match=pattern):
+            model.split_topics(docs, request_arg)
+    assert embedder.batch_sizes == []
+    assert model.topics_ == before_topics
+    assert len(model.history_) == before_history
+
+    # Batch split without renumbering runs one global c-TF-IDF pass and keeps untouched IDs
+    original_ctfidf = model._c_tf_idf
+    ctfidf_calls = []
+
+    def counting_ctfidf(*args, **kwargs):
+        ctfidf_calls.append(1)
+        return original_ctfidf(*args, **kwargs)
+
+    monkeypatch.setattr(model, "_c_tf_idf", counting_ctfidf)
+    result = model.split_topics(docs, {np.int64(0): np.int64(2), 1: 2}, embeddings=embeddings, renumber=False)
+    model._topics.check()
+    assert len(ctfidf_calls) == 1
+    assert result == {0: [4, 5], 1: [6, 7]}
+    assert all(type(key) is int for key in result)
+    assert model._topics.topic_ids() == [-1, 2, 3, 4, 5, 6, 7]
+    assert model._topics[2].custom_label == "Music"
+    assert model._topics[3].custom_label == "Cooking"
+    assert set(model.topics_[2:8]) == {4, 5}
+    assert len(set(model.topics_[2:5])) == 1 and len(set(model.topics_[5:8])) == 1
+    assert set(model.topics_[8:12]) == {6, 7}
+    assert len(set(model.topics_[8:10])) == 1 and len(set(model.topics_[10:12])) == 1
+    assert json.loads(json.dumps(model.history_)) == model.history_
+    assert model.history_[-1]["params"] == {
+        "topics_to_split": {"0": 2, "1": 2},
+        "renumber": False,
+        "new_topics": {"0": [4, 5], "1": [6, 7]},
+    }
+
+    # One undo reverts the entire batch
+    assert model.undo()["params"] == {"reverted": "split_topics"}
+    assert model.topics_ == before_topics
+    model._topics.check()
+
+    # Without precomputed embeddings, only the union of target rows is embedded in one call
+    music_embedding = model._topics[2].embedding.copy()
+    renumbered = model.split_topics(docs, {0: 2, 1: 2})
+    model._topics.check()
+    assert embedder.batch_sizes == [10]
+    assert model._topics.topic_ids() == [-1, 0, 1, 2, 3, 4, 5]
+    assert set(renumbered) == {0, 1}
+    assert set(model.topics_[2:8]) == set(renumbered[0])
+    assert set(model.topics_[8:12]) == set(renumbered[1])
+    assert set(renumbered[0]).isdisjoint(renumbered[1])
+    assert np.allclose(model._topics[model.topics_[12]].embedding, music_embedding)
+    assert model.history_[-1]["params"] == {
+        "topics_to_split": {"0": 2, "1": 2},
+        "new_topics": {"0": renumbered[0], "1": renumbered[1]},
+    }
+
+
+def test_edits_refresh_representative_docs_only_for_changed_topics(monkeypatch):
+    """Topic edits recompute representative documents only for changed or empty topics."""
+    docs, topics, embeddings = _four_topic_corpus()
+    model = BERTopic(umap_model=BaseDimensionalityReduction(), hdbscan_model=BaseCluster())
+    model.fit(docs, embeddings=embeddings, y=topics)
+
+    original_extract = model._extract_representative_docs
+    extracted = []
+
+    def recording_extract(**kwargs):
+        result = original_extract(**kwargs)
+        extracted.append(list(result[0]))
+        return result
+
+    monkeypatch.setattr(model, "_extract_representative_docs", recording_extract)
+    model._topics[2].representative_documents = ["kept-sentinel"]
+    model._topics[-1].representative_documents = ["outlier-sentinel"]
+
+    model.merge_topics(docs, [1, 3], renumber=False)
+    assert extracted == [[1]]
+    assert model._topics[2].representative_documents == ["kept-sentinel"]
+    assert len(model._topics[1].representative_documents) == 3
+
+    extracted.clear()
+    new_ids = model.split_topics(docs, 0, nr_topics=2, embeddings=embeddings, renumber=False)
+    assert new_ids == [3, 4]
+    assert extracted == [[3, 4]]
+    assert model._topics[2].representative_documents == ["kept-sentinel"]
+    assert set(model._topics[3].representative_documents) <= set(docs[2:8])
+    assert set(model._topics[4].representative_documents) <= set(docs[2:8])
+
+    extracted.clear()
+    model.update_topics(docs, topics=list(model.topics_))
+    assert extracted == []
+
+    moved = list(model.topics_)
+    moved[moved.index(3)] = 4
+    model.update_topics(docs, topics=moved)
+    assert extracted == [[3, 4]]
+    assert model._topics[2].representative_documents == ["kept-sentinel"]
+
+    extracted.clear()
+    model.reduce_topics(docs, nr_topics=99)
+    assert extracted == []
+
+    model.reduce_topics(docs, nr_topics=4)
+    assert len(extracted) == 1 and len(extracted[0]) == 1
+    assert model._topics[-1].representative_documents == ["outlier-sentinel"]
+
+    # A topic without representative documents yet is filled in even when no rows moved
+    extracted.clear()
+    model._topics[-1].representative_documents = []
+    model.update_topics(docs, topics=list(model.topics_))
+    assert extracted == [[-1]]
+    assert model._topics[-1].representative_documents
+
+    # Changing vectorizer settings refreshes every topic
+    extracted.clear()
+    model._topics[-1].representative_documents = ["outlier-sentinel"]
+    model.update_topics(docs, n_gram_range=(1, 2))
+    assert extracted == [model._topics.topic_ids()]
+    assert model._topics[-1].representative_documents != ["outlier-sentinel"]
+    model._topics.check()
+
+
+def test_extract_representative_docs_groups_in_one_pass(monkeypatch):
+    """Representative doc extraction avoids per-topic slicing, samples repeatably, and filters by topic."""
+    from bertopic._corpus import Corpus
+
+    text_docs = [f"planet orbit rocket token{index}" for index in range(10)]
+    docs = ["", text_docs[0], *text_docs, "", "", "", ""]
+    topics = [0] * 13 + [1] * 3
+    embeddings = np.tile(np.array([1.0, 0.0]), (len(docs), 1))
+    embeddings[13:] = [0.0, 1.0]
+
+    model = BERTopic(umap_model=BaseDimensionalityReduction(), hdbscan_model=BaseCluster())
+    model.fit(docs, embeddings=embeddings, y=topics)
+
+    original_indices = np.arange(100, 100 + len(docs))
+    corpus = Corpus(documents=docs, topics=topics, original_indices=original_indices)
+    text_rows = [row for row in range(13) if docs[row]]
+    sampled_rows = [text_rows[index] for index in np.random.default_rng(42).choice(len(text_rows), 5, False)]
+    sampled_docs = [docs[row] for row in sampled_rows]
+
+    def forbid_select(*args, **kwargs):
+        raise AssertionError("Corpus._select should not be called per topic")
+
+    monkeypatch.setattr(Corpus, "_select", forbid_select)
+    runs = [
+        model._extract_representative_docs(
+            c_tf_idf=model._topics.c_tf_idf, corpus=corpus, nr_samples=5, nr_repr_docs=2
+        )
+        for _ in range(3)
+    ]
+    assert runs[0] == runs[1] == runs[2]
+    mappings, flat_docs, flat_indices, doc_ids = runs[0]
+
+    assert len(mappings[0]) == 2 and len(set(mappings[0])) == 2
+    assert all(mappings[0]) and set(mappings[0]) <= set(sampled_docs)
+    assert mappings[1] == [""]
+    assert flat_docs == mappings[0] + mappings[1]
+    assert flat_indices == [[0, 1], [2]]
+    assert list(doc_ids[0]) == [original_indices[row] for row in sampled_rows if docs[row] in mappings[0]]
+    assert list(doc_ids[1]) == [113, 114, 115]
+
+    # Below nr_samples every text row is kept in original order, and topic_ids skips other topics
+    _, _, subset_indices, subset_ids = model._extract_representative_docs(
+        c_tf_idf=model._topics.c_tf_idf, corpus=corpus, nr_samples=100, nr_repr_docs=20, topic_ids={0}
+    )
+    assert subset_indices == [list(range(10))]
+    assert list(subset_ids[0]) == [original_indices[row] for row in text_rows]
+
+    only_empty, only_flat, only_indices, _ = model._extract_representative_docs(
+        c_tf_idf=model._topics.c_tf_idf, corpus=corpus, nr_samples=5, nr_repr_docs=2, topic_ids={1}
+    )
+    assert only_empty == {1: [""]} and only_flat == [""] and only_indices == [[0]]
+
+    empty_result = model._extract_representative_docs(
+        c_tf_idf=model._topics.c_tf_idf, corpus=Corpus(documents=["alpha"])
+    )
+    assert empty_result == ({}, [], [], [])

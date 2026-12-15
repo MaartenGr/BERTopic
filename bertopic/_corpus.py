@@ -230,28 +230,6 @@ class Corpus:
         """Return a Corpus containing the rows at `indices`, in ascending index order."""
         return self._select(sorted(indices))
 
-    def get_topic(self, topic_id: int, nr_samples: int | None = None, with_text: bool = False) -> "Corpus":
-        """Return a Corpus containing only rows assigned to `topic_id`.
-
-        Arguments:
-            topic_id: The topic ID to filter by.
-            nr_samples: The number of rows to randomly sample for the topic.
-            with_text: Whether to keep only the rows that have text, before any sampling.
-        """
-        filtered_indices = [index for index, topic in enumerate(self.topics) if topic == topic_id]
-        if with_text:
-            filtered_indices = [index for index in filtered_indices if self.documents[index]]
-
-        # Sample rows when above the limit, seeded so that representative documents
-        # and any LLM representation built from them repeat across runs
-        if nr_samples is not None and len(filtered_indices) > nr_samples:
-            sampled_indices = np.random.default_rng(42).choice(
-                len(filtered_indices), size=nr_samples, replace=False
-            )
-            filtered_indices = [filtered_indices[index] for index in sampled_indices]
-
-        return self._select(filtered_indices)
-
     @property
     def nr_documents(self) -> int:
         """How many distinct documents these rows came from, which equals the row count

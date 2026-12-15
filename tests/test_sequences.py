@@ -109,7 +109,7 @@ def split_a_topic(topic_model, documents, embeddings):
         (topic_id for topic_id in topic_model.topic_sizes_ if topic_id != -1),
         key=topic_model.topic_sizes_.get,
     )
-    new_ids = topic_model.split_topic(documents, topic=largest, nr_topics=2, embeddings=embeddings)
+    new_ids = topic_model.split_topics(documents, topics_to_split=largest, nr_topics=2, embeddings=embeddings)
     assert len(new_ids) == 2
     return topic_model
 
@@ -134,7 +134,9 @@ def merge_without_renumbering(topic_model, documents, embeddings):
 
 
 def split_without_renumbering(topic_model, documents, embeddings):
-    new_ids = topic_model.split_topic(documents, topic=0, nr_topics=2, embeddings=embeddings, renumber=False)
+    new_ids = topic_model.split_topics(
+        documents, topics_to_split=0, nr_topics=2, embeddings=embeddings, renumber=False
+    )
     assert len(new_ids) == 2
     assert 0 not in topic_model.topic_sizes_
     assert {2, 4, *new_ids} <= set(topic_model.topic_sizes_)

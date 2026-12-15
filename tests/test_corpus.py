@@ -213,8 +213,8 @@ def test_sort_by_timestamps_returns_new_sorted_corpus():
     assert corpus.documents == ["late", "early", "middle"]
 
 
-def test_selecting_by_topic_carries_both_channels():
-    """`get_topic` used to drop image media entirely."""
+def test_selecting_by_index_carries_both_channels():
+    """Slicing a corpus preserves media and modality alongside documents."""
     corpus = Corpus(
         documents=["first", "second", "third"],
         media=["a.png", "b.png", "c.png"],
@@ -222,7 +222,7 @@ def test_selecting_by_topic_carries_both_channels():
         topics=np.array([0, 1, 0]),
     )
 
-    selected = corpus.get_topic(0)
+    selected = corpus.get_corpus_by_indices([0, 2])
 
     assert selected.media == ["a.png", "c.png"]
     assert selected.modality == [Modality.IMAGE, Modality.IMAGE]
@@ -278,58 +278,12 @@ def test_selecting_by_index_carries_document_ids():
     assert selected.nr_documents == 2
 
 
-def test_selecting_by_topic_carries_document_ids():
-    corpus = Corpus(
-        documents=["a", "b", "c"],
-        document_ids=np.array([0, 0, 1]),
-        topics=np.array([0, 1, 0]),
-    )
-
-    selected = corpus.get_topic(0)
-
-    assert list(selected.document_ids) == [0, 1]
-
-
 def test_mismatched_document_ids_are_rejected():
     """A grouping key that is not one-per-row would silently misalign every later zip."""
     corpus = Corpus(documents=["first", "second"])
 
     with pytest.raises(ValueError):
         corpus.document_ids = np.array([0])
-
-
-def test_candidate_sampling_is_repeatable():
-    """Representative documents feed LLM representations, so they must not drift.
-
-    The sampling was unseeded, so every fit chose different candidates and any label
-    built from them changed run to run. `random_state` on UMAP does not reach here.
-    """
-    corpus = Corpus(
-        documents=[f"document {index}" for index in range(1000)],
-        topics=np.array([0] * 1000),
-        embeddings=np.zeros((1000, 4)),
-    )
-
-    runs = [corpus.get_topic(0, nr_samples=100).documents for _ in range(3)]
-
-    assert runs[0] == runs[1] == runs[2]
-
-
-def test_sampling_only_kicks_in_above_the_limit():
-    """A topic smaller than `nr_samples` keeps every document, in order."""
-    corpus = Corpus(documents=["a", "b", "c"], topics=np.array([0, 0, 0]))
-
-    assert corpus.get_topic(0, nr_samples=100).documents == ["a", "b", "c"]
-
-
-def test_rows_without_text_can_be_left_out_before_sampling():
-    """Only a sample of a topic's media is ever described, so its text is rare among the rows."""
-    corpus = Corpus(documents=["a", "", "b", ""], topics=np.array([0, 0, 0, 0]))
-
-    selected = corpus.get_topic(0, with_text=True)
-
-    assert selected.documents == ["a", "b"]
-    assert list(selected.original_indices) == [0, 2]
 
 
 # --------------------------------------------------------------------------------------

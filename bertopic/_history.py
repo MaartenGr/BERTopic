@@ -77,8 +77,8 @@ def track_edit(method):
                 if len(previous) == len(current)
                 else len(current)
             )
-        if method.__name__ == "split_topic":
-            params["new_topics"] = list(result)
+        if method.__name__ == "split_topics":
+            params["new_topics"] = to_json(result)
         elif method.__name__ == "sort_topics":
             params["renumbered"] = sum(old != new for old, new in result.items())
 

@@ -22,7 +22,7 @@ from bertopic._config import get_output
 import scipy.sparse as sp
 
 
-from collections import Counter, deque
+from collections import Counter, defaultdict, deque
 from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
@@ -1143,7 +1143,7 @@ class BERTopic:
         )
 
         self._extract_representations(corpus, fine_tune=True, changed_topics=changed_topics)
-        self._save_representative_docs(corpus)
+        self._save_representative_docs(corpus, changed_topics=changed_topics)
 
     def get_topics(self, full: bool = False) -> dict[str, tuple[str, float]]:
         """Return topics with top n words and their c-TF-IDF score.
@@ -1676,13 +1676,13 @@ class BERTopic:
 
         # Recalculate c-TF-IDF globally and rerun representation models only on merged topics
         self._extract_representations(corpus, changed_topics=changed_topics)
-        self._save_representative_docs(corpus)
+        self._save_representative_docs(corpus, changed_topics=changed_topics)
 
     @track_edit
-    def split_topic(
+    def split_topics(
         self,
         docs: list[str],
-        topic: int,
+        topics_to_split: int | dict[int, int],
         nr_topics: int = 2,
         embeddings: np.ndarray | None = None,
         *,
@@ -1691,20 +1691,23 @@ class BERTopic:
         video: list | None = None,
         code: list[str] | None = None,
         renumber: bool = True,
-    ) -> list[int]:
-        """Split a single topic into multiple sub-topics.
+    ) -> list[int] | dict[int, list[int]]:
+        """Split one or more topics into sub-topics in a single pass.
 
-        Clusters the L2-normalized document embeddings of `topic` with K-Means, replaces
-        `topic` with the resulting sub-topics, optionally renumbers topics by frequency,
-        recomputes c-TF-IDF globally, and reruns representation models only on the new
-        sub-topics.
+        Clusters the L2-normalized document embeddings of each target topic with K-Means,
+        replaces each target topic with its new sub-topics, optionally renumbers topics by
+        frequency, recomputes c-TF-IDF globally once, and refreshes representation models and
+        representative documents only for the new sub-topics.
 
         Arguments:
             docs: The documents used when calling `fit` or `fit_transform`.
-            topic: The topic ID to split (including `-1` to cluster outliers).
-            nr_topics: Number of sub-topics to split `topic` into (at least 2).
+            topics_to_split: Either a single topic ID to split (including `-1` to cluster
+                             outliers) or a dictionary mapping each topic ID to its number of
+                             sub-topics.
+            nr_topics: Number of sub-topics when `topics_to_split` is a single topic ID
+                       (at least 2). Ignored when `topics_to_split` is a dictionary.
             embeddings: Optional precomputed embeddings for `docs`. When omitted, only the
-                        documents belonging to `topic` are embedded.
+                        documents belonging to the split topics are embedded.
             images: Images used when calling `fit` or `fit_transform`.
             audio: Audio paths used when calling `fit` or `fit_transform`.
             video: Video paths used when calling `fit` or `fit_transform`.
@@ -1714,70 +1717,95 @@ class BERTopic:
                       sub-topics fresh IDs above the current maximum.
 
         Returns:
-            The sorted topic IDs of the newly created sub-topics.
+            The sorted new topic IDs when `topics_to_split` is an integer, or a dictionary
+            mapping each original topic ID to its sorted new topic IDs.
 
         Examples:
         ```python
-        new_topic_ids = topic_model.split_topic(docs, topic=0, nr_topics=3)
+        new_topic_ids = topic_model.split_topics(docs, 0, nr_topics=3)
+        batch_ids = topic_model.split_topics(docs, {0: 3, 4: 2}, renumber=False)
         ```
         """
         check_is_fitted(self)
         check_documents_type(docs)
-        if topic not in self._topics.topics:
-            raise ValueError(f"Topic {topic} does not exist.")
-        if not isinstance(nr_topics, (int, np.integer)) or isinstance(nr_topics, bool) or nr_topics < 2:
-            raise ValueError("`nr_topics` must be an integer of at least 2.")
+        is_batch = isinstance(topics_to_split, dict)
+        raw_splits = list(topics_to_split.items()) if is_batch else [(topics_to_split, nr_topics)]
+        if not raw_splits:
+            raise ValueError("`topics_to_split` cannot be empty.")
+
+        splits = {}
+        for topic_id, count in raw_splits:
+            is_int = isinstance(topic_id, (int, np.integer)) and not isinstance(topic_id, bool)
+            if not is_int or int(topic_id) not in self._topics.topics:
+                raise ValueError(f"Topic {topic_id} does not exist.")
+            if isinstance(count, bool) or not isinstance(count, (int, np.integer)) or count < 2:
+                raise ValueError("`nr_topics` must be an integer of at least 2.")
+            splits[int(topic_id)] = int(count)
 
         corpus = Corpus.from_inputs(
             documents=docs, images=images, audio=audio, video=video, code=code, embeddings=embeddings
         )
-        if len(corpus) != len(self.topics_):
+        predictions = list(self._topics.predictions)
+        if len(corpus) != len(predictions):
             raise ValueError(
-                f"Number of documents ({len(corpus)}) does not match fitted topics ({len(self.topics_)})."
+                f"Number of documents ({len(corpus)}) does not match fitted topics ({len(predictions)})."
             )
 
-        member_indices = [index for index, topic_id in enumerate(self.topics_) if topic_id == topic]
-        if len(member_indices) < nr_topics:
-            raise ValueError(
-                f"Topic {topic} has {len(member_indices)} document(s) and cannot be split into {nr_topics}."
-            )
+        members = {topic_id: [] for topic_id in splits}
+        for index, topic_id in enumerate(predictions):
+            if topic_id in members:
+                members[topic_id].append(index)
+        for topic_id, count in splits.items():
+            nr_members = len(members[topic_id])
+            if nr_members < count:
+                raise ValueError(
+                    f"Topic {topic_id} has {nr_members} document(s) and cannot be split into {count}."
+                )
 
-        # Reuse passed embeddings, or embed only the rows belonging to `topic`
+        # Reuse passed embeddings, or embed only the rows belonging to the split topics
         if corpus.embeddings is None:
             if self.embedding_model is None:
                 raise ValueError(
                     "Pass `embeddings` or instantiate BERTopic with an `embedding_model` to split a topic."
                 )
-            member_embeddings = self._embed_corpus(
-                corpus.get_corpus_by_indices(member_indices), verbose=self.verbose
+            target_indices = sorted(index for indices in members.values() for index in indices)
+            target_embeddings = self._embed_corpus(
+                corpus.get_corpus_by_indices(target_indices), verbose=self.verbose
             )
             topic_embeddings = {topic_obj.id: topic_obj.embedding for topic_obj in self._topics}
-            doc_embeddings = np.array([topic_embeddings[topic_id] for topic_id in self.topics_])
-            doc_embeddings[member_indices] = member_embeddings
+            doc_embeddings = np.array([topic_embeddings[topic_id] for topic_id in predictions])
+            doc_embeddings[target_indices] = target_embeddings
             corpus.embeddings = doc_embeddings
-        else:
-            member_embeddings = corpus.embeddings[member_indices]
 
         # Cluster L2-normalized member embeddings and assign fresh topic IDs
-        sub_labels = KMeans(n_clusters=int(nr_topics), n_init=10, random_state=42).fit_predict(
-            normalize(member_embeddings, norm="l2")
-        )
         next_id = max(self._topics.topic_ids(), default=-1) + 1
-        new_ids = [next_id + offset for offset in range(int(nr_topics))]
-        predictions = list(self.topics_)
-        for row_index, sub_label in zip(member_indices, sub_labels):
-            predictions[row_index] = new_ids[int(sub_label)]
+        created_ids = {}
+        for topic_id, count in splits.items():
+            sub_labels = KMeans(n_clusters=count, n_init=10, random_state=42).fit_predict(
+                normalize(corpus.embeddings[members[topic_id]], norm="l2")
+            )
+            created_ids[topic_id] = list(range(next_id, next_id + count))
+            for row_index, sub_label in zip(members[topic_id], sub_labels):
+                predictions[row_index] = next_id + int(sub_label)
+            next_id += count
 
-        # Update Topics, optionally renumber by frequency, and rerun representation models on new sub-topics
+        # Update Topics, optionally renumber by frequency, and refresh only the new sub-topics
         self._topics.assign(predictions, probabilities=None)
-        split_topics = [self._topics[topic_id] for topic_id in new_ids if topic_id in self._topics.topics]
+        created_topics = {
+            topic_id: [self._topics[new_id] for new_id in new_ids if new_id in self._topics.topics]
+            for topic_id, new_ids in created_ids.items()
+        }
         if renumber:
             self._topics.sort_by_frequency()
-        final_ids = sorted(topic_obj.id for topic_obj in split_topics)
+        final_ids = {
+            topic_id: sorted(topic_obj.id for topic_obj in topic_objs)
+            for topic_id, topic_objs in created_topics.items()
+        }
+        changed_topics = {new_id for new_ids in final_ids.values() for new_id in new_ids}
 
-        self._extract_representations(corpus, changed_topics=set(final_ids))
-        self._save_representative_docs(corpus)
-        return final_ids
+        self._extract_representations(corpus, changed_topics=changed_topics)
+        self._save_representative_docs(corpus, changed_topics=changed_topics)
+        return final_ids if is_batch else next(iter(final_ids.values()))
 
     @track_edit
     def delete_topics(self, topics_to_delete: list[int] | int, *, renumber: bool = True) -> None:
@@ -1903,8 +1931,8 @@ class BERTopic:
         )
 
         # Reduce number of topics
-        self._reduce_topics(corpus, use_ctfidf)
-        self._save_representative_docs(corpus)
+        changed_topics = self._reduce_topics(corpus, use_ctfidf)
+        self._save_representative_docs(corpus, changed_topics=changed_topics)
 
         # TODO: Check if zeroshot probabilities need to be updated
         # corpus = zeroshot.update_probabilities(topic_model=self, corpus=corpus, zeroshot_docs=zeroshot_docs)
@@ -2871,19 +2899,27 @@ class BERTopic:
         if verbose:
             logger.info("Representation - Completed \u2713")
 
-    def _save_representative_docs(self, corpus: Corpus):
+    def _save_representative_docs(self, corpus: Corpus, changed_topics: set[int] | None = None):
         """Save the 3 most representative docs per topic.
 
         Arguments:
             corpus: Corpus object containing documents and their corresponding IDs
+            changed_topics: When set, recompute representative docs only for these topic IDs
+                            and any topic that does not have representative docs yet.
         Updates:
             self.representative_docs_: Populate each topic with 3 representative docs
         """
+        if changed_topics is not None:
+            missing = {topic.id for topic in self._topics if not topic.representative_documents}
+            changed_topics = changed_topics | missing
+            if not changed_topics:
+                return
         representative_docs, _, _, _ = self._extract_representative_docs(
             c_tf_idf=self._topics.c_tf_idf,
             corpus=replace(corpus, topics=self._topics.predictions),
             nr_samples=500,
             nr_repr_docs=3,
+            topic_ids=changed_topics,
         )
         self._topics.set_data(representative_documents=representative_docs)
 
@@ -2894,6 +2930,7 @@ class BERTopic:
         nr_samples: int = 500,
         nr_repr_docs: int = 5,
         diversity: float | None = None,
+        topic_ids: set[int] | None = None,
     ) -> Union[List[str], List[List[int]]]:
         """Approximate most representative documents per topic by sampling
         a subset of the documents in each topic and calculating which are
@@ -2907,6 +2944,7 @@ class BERTopic:
             nr_repr_docs: The number of representative documents to extract per topic
             diversity: The diversity between the most representative documents.
                        If None, no MMR is used. Otherwise, accepts values between 0 and 1.
+            topic_ids: When set, extract representative documents only for these topic IDs.
 
         Returns:
             repr_docs_mappings: A dictionary from topic to representative documents
@@ -2921,17 +2959,27 @@ class BERTopic:
         repr_docs_indices = []
         repr_docs_mappings = {}
         repr_docs_ids = []
-        topic_ids = corpus.topic_ids()
+        # Group row indices by topic once instead of scanning the corpus per topic
+        rows_by_topic = defaultdict(list)
+        if corpus.topics is not None:
+            for row_index, topic_id in enumerate(corpus.topics):
+                rows_by_topic[int(topic_id)].append(row_index)
 
-        for index, topic_id in enumerate(topic_ids):
-            # Slice data from the rows with text, since a topic's media is only ever described
+        for index, topic_id in enumerate(sorted(rows_by_topic)):
+            if topic_ids is not None and topic_id not in topic_ids:
+                continue
+
+            # Sample deterministically from rows with text, since media is only described
             # for a sample; a topic with no text at all falls back to every row
-            selection = corpus.get_topic(topic_id, nr_samples=nr_samples, with_text=True)
-            if len(selection.documents) == 0:
-                selection = corpus.get_topic(topic_id, nr_samples=nr_samples)
+            row_indices = rows_by_topic[topic_id]
+            row_indices = [row for row in row_indices if corpus.documents[row]] or row_indices
+            if nr_samples is not None and len(row_indices) > nr_samples:
+                sampled = np.random.default_rng(42).choice(len(row_indices), size=nr_samples, replace=False)
+                row_indices = [row_indices[sample_index] for sample_index in sampled]
+            selected_docs = [corpus.documents[row] for row in row_indices]
 
             # Repeated documents, such as cross-posts, are candidates only once
-            documents = list(dict.fromkeys(selection.documents))
+            documents = list(dict.fromkeys(selected_docs))
 
             # Calculate similarity
             nr_docs = nr_repr_docs if len(documents) > nr_repr_docs else len(documents)
@@ -2955,20 +3003,13 @@ class BERTopic:
                 docs = [documents[index] for index in indices]
 
             doc_ids = [
-                selection.original_indices[index]
-                for index, doc in enumerate(selection.documents)
-                if doc in docs
+                corpus.original_indices[row] for row, doc in zip(row_indices, selected_docs) if doc in docs
             ]
             repr_docs_ids.append(doc_ids)
+            start = len(repr_docs)
             repr_docs.extend(docs)
-            repr_docs_indices.append(
-                [repr_docs_indices[-1][-1] + i + 1 if index != 0 else i for i in range(nr_docs)]
-            )
-
-        # Create mapping from topic to representative documents
-        repr_docs_mappings = {
-            topic_id: repr_docs[i[0] : i[-1] + 1] for topic_id, i in zip(topic_ids, repr_docs_indices)
-        }
+            repr_docs_indices.append(list(range(start, len(repr_docs))))
+            repr_docs_mappings[topic_id] = docs
 
         return repr_docs_mappings, repr_docs, repr_docs_indices, repr_docs_ids
 
@@ -3226,7 +3267,7 @@ class BERTopic:
             self._topics.sort_by_frequency()
         return {topic.id for topic in changed}
 
-    def _reduce_topics(self, corpus: Corpus, use_ctfidf: bool = False, update_all: bool = False) -> None:
+    def _reduce_topics(self, corpus: Corpus, use_ctfidf: bool = False, update_all: bool = False) -> set[int]:
         """Reduce topics to self.nr_topics.
 
         Arguments:
@@ -3234,9 +3275,12 @@ class BERTopic:
             use_ctfidf: Whether to calculate distances between topics based on c-TF-IDF embeddings. If False, semantic
                         embeddings are used.
             update_all: If True, rerun representation models on every topic (used during initial fit).
+
+        Returns:
+            The topic IDs created or modified by merging.
         """
         if not self.nr_topics:
-            return
+            return set()
 
         logger.info("Topic reduction - Reducing number of topics")
         initial_nr_topics = len(self._topics)
@@ -3261,6 +3305,7 @@ class BERTopic:
             logger.info(
                 f"Topic reduction - Reduced number of topics from {initial_nr_topics} to {len(self._topics)}"
             )
+        return changed_topics
 
     def _reduce_to_n_topics(self, use_ctfidf: bool = False) -> set[int]:
         """Merge topics down to self.nr_topics and return the final IDs of merged topics."""
