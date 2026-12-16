@@ -990,3 +990,106 @@ def test_extract_representative_docs_groups_in_one_pass(monkeypatch):
         c_tf_idf=model._topics.c_tf_idf, corpus=Corpus(documents=["alpha"])
     )
     assert empty_result == ({}, [], [], [])
+
+
+def test_c_tf_idf_warns_when_min_df_or_max_df_filters_topics(caplog):
+    """Warn when `min_df` or `max_df` filters across joined topics during `fit`, not otherwise."""
+    import logging
+
+    from sklearn.feature_extraction.text import CountVectorizer
+
+    from bertopic.vectorizers import OnlineCountVectorizer
+
+    docs = ["common alpha one", "common beta two", "common gamma three", "common delta four"]
+    embeddings = np.eye(4)
+    topics = [0, 1, 2, 3]
+
+    def fit_warnings(vectorizer):
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger="BERTopic"):
+            model = BERTopic(
+                umap_model=BaseDimensionalityReduction(),
+                hdbscan_model=BaseCluster(),
+                vectorizer_model=vectorizer,
+                verbose=False,
+            )
+            model.fit(docs, embeddings=embeddings, y=topics)
+        return [record.getMessage() for record in caplog.records if "count topics" in record.getMessage()]
+
+    for vectorizer in (
+        CountVectorizer(min_df=2),
+        CountVectorizer(min_df=0.6),
+        CountVectorizer(max_df=0.5),
+        CountVectorizer(max_df=2),
+    ):
+        messages = fit_warnings(vectorizer)
+        assert len(messages) == 1
+        assert "4 joined topic documents" in messages[0]
+
+    # Warning also fires before scikit-learn rejects a min_df larger than the topic count
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="BERTopic"), pytest.raises(ValueError):
+        BERTopic(
+            umap_model=BaseDimensionalityReduction(),
+            hdbscan_model=BaseCluster(),
+            vectorizer_model=CountVectorizer(min_df=10),
+        ).fit(docs, embeddings=embeddings, y=topics)
+    assert any("4 joined topic documents" in record.getMessage() for record in caplog.records)
+
+    class CustomVectorizer:
+        def __init__(self):
+            self._inner = CountVectorizer()
+
+        def fit_transform(self, raw_documents):
+            return self._inner.fit_transform(raw_documents)
+
+        def transform(self, raw_documents):
+            return self._inner.transform(raw_documents)
+
+        def get_feature_names_out(self):
+            return self._inner.get_feature_names_out()
+
+    for vectorizer in (
+        CountVectorizer(),
+        CountVectorizer(min_df=0.0, max_df=4),
+        CountVectorizer(min_df=0.2),
+        CustomVectorizer(),
+    ):
+        assert fit_warnings(vectorizer) == []
+
+    # Transform-only and partial_fit calls do not warn
+    model = BERTopic(
+        umap_model=BaseDimensionalityReduction(),
+        hdbscan_model=BaseCluster(),
+        vectorizer_model=CountVectorizer(min_df=2),
+    ).fit(docs, embeddings=embeddings, y=topics)
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="BERTopic"):
+        model._c_tf_idf({0: "common alpha"}, fit=False)
+        online = BERTopic(vectorizer_model=OnlineCountVectorizer(min_df=2))
+        online._c_tf_idf({0: "common alpha", 1: "common beta"}, partial_fit=True)
+    assert not any("count topics" in record.getMessage() for record in caplog.records)
+
+
+def test_load_pickle_keeps_falsy_embedding_model(tmp_path):
+    """`BERTopic.load` attaches a passed `embedding_model` to a pickle even when `bool(model)` is False."""
+    from bertopic.backend import BaseEmbedder
+
+    class FalsyEmbedder(BaseEmbedder):
+        def __len__(self):
+            return 0
+
+        def embed(self, documents, verbose=False):
+            return np.zeros((len(documents), 4))
+
+    docs, topics, embeddings = _mixed_topic_corpus()
+    model = BERTopic(umap_model=BaseDimensionalityReduction(), hdbscan_model=BaseCluster())
+    model.fit(docs, embeddings=embeddings, y=topics)
+
+    path = tmp_path / "model.pkl"
+    model.save(str(path), serialization="pickle", save_embedding_model=False)
+
+    embedder = FalsyEmbedder()
+    assert not bool(embedder)
+    loaded = BERTopic.load(str(path), embedding_model=embedder)
+    assert loaded.embedding_model is embedder

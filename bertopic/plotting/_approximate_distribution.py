@@ -25,7 +25,7 @@ def visualize_approximate_distribution(
 
     Note:
     This function will return a styled GT table if Great Tables is installed. If not,
-    it will return a plain polars DataFrame. To install great_tables:
+    it will return a plain DataFrame. To install great_tables:
 
     `pip install great_tables`
 
@@ -39,7 +39,7 @@ def visualize_approximate_distribution(
                    topic distribution values.
 
     Returns:
-        df: A styled GT table or polars DataFrame indicating the best fitting topics
+        df: A styled GT table or DataFrame indicating the best fitting topics
             for each token.
 
     Examples:

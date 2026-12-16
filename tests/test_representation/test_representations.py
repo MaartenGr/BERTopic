@@ -474,3 +474,24 @@ def test_multimodal_merge_reruns_media_representation_only_for_merged_topic():
     assert len(calls) == 2
     assert len(calls[-1]) == 1
     assert model._topics[1].representations["Media"] is untouched_media
+
+
+def test_keybert_inspired_requires_embedding_model(tmp_path):
+    """`KeyBERTInspired` raises a clear ValueError when a model has no `embedding_model` attached."""
+    from bertopic.representation import KeyBERTInspired
+
+    docs = ["space rocket orbit", "moon planet launch", "garden flower soil", "forest tree leaf"]
+    embeddings = np.array([[1.0, 0.0], [0.9, 0.1], [0.0, 1.0], [0.1, 0.9]])
+    model = BERTopic(umap_model=BaseDimensionalityReduction(), hdbscan_model=BaseCluster())
+    model.fit(docs, embeddings=embeddings, y=[0, 0, 1, 1])
+
+    path = tmp_path / "model.pkl"
+    model.save(str(path), serialization="pickle", save_embedding_model=False)
+    loaded = BERTopic.load(str(path))
+    assert loaded.embedding_model is None
+
+    with pytest.raises(ValueError, match=r"BERTopic\.load"):
+        loaded.update_topics(docs, representation_model=KeyBERTInspired())
+
+    assert loaded.representation_model is None
+    assert len(loaded.history_) == 1

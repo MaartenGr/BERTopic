@@ -91,6 +91,12 @@ class KeyBERTInspired(BaseRepresentation):
         Returns:
             updated_topics: Updated topic representations
         """
+        if topic_model.embedding_model is None:
+            raise ValueError(
+                "KeyBERTInspired requires an `embedding_model` on the BERTopic model. "
+                "Pass `embedding_model` to `BERTopic(...)` or `BERTopic.load(path, embedding_model=...)`."
+            )
+
         # We extract the top n representative documents per class
         _, representative_docs, repr_doc_indices, _ = topic_model._extract_representative_docs(
             c_tf_idf=c_tf_idf,

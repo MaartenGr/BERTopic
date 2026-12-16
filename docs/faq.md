@@ -162,7 +162,7 @@ topic_model = BERTopic(vectorizer_model=vectorizer_model)
 ```
 
 The [min_df](https://scikit-learn.org/stable/modules/generated/sklearn.feature_extraction.text.CountVectorizer.html)
-parameter is used to indicate the minimum frequency of words. Setting this value larger than 1 can significantly reduce memory.
+parameter counts the minimum number of topics a word must appear in, since BERTopic joins each topic's documents before fitting `CountVectorizer`. Setting this value larger than 1 can significantly reduce memory, though it can also drop words unique to a few topics. Use `max_features` if you want to cap the vocabulary size while keeping those words.
 
 * Fourth, you can use <a href="/BERTopic/getting_started/online/online.html">online topic modeling</a> instead to use BERTopic on big data by training the model in chunks
 

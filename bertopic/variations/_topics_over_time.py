@@ -75,7 +75,7 @@ def topics_over_time(
                                   costly.
 
     Returns:
-        topics_over_time: A polars DataFrame with columns:
+        topics_over_time: A DataFrame with columns:
             - Topic: The topic ID
             - Words: The top words for the topic at this timestamp
             - Frequency: The number of documents for the topic at this timestamp
@@ -168,7 +168,7 @@ def topics_over_time(
 
 
 def _topics_over_time_to_dataframe(topics_dict: dict) -> IntoDataFrame:
-    """Convert topics over time dictionary to a polars DataFrame.
+    """Convert topics over time dictionary to a DataFrame.
 
     Arguments:
         topics_dict: Dictionary mapping timestamps to Topics objects.

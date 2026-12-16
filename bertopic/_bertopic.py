@@ -228,6 +228,8 @@ class BERTopic:
                            NOTE: You can also pass in any clustering algorithm as long as it has
                            `.fit` and `.predict` functions along with the `.labels_` variable.
             vectorizer_model: Pass in a custom `CountVectorizer` instead of the default model.
+                              It is fitted on one joined string per topic, so `min_df` and `max_df`
+                              count topics rather than individual documents.
             ctfidf_model: Pass in a custom ClassTfidfTransformer instead of the default model.
             representation_model: Pass in a model that fine-tunes the topic representations
                                   calculated through c-TF-IDF. Models from `bertopic.representation`
@@ -1051,7 +1053,9 @@ class BERTopic:
                          too high can negatively impact topic embeddings as topics
                          are typically best represented by at most 10 words.
             n_gram_range: The n-gram range for a new CountVectorizer, replacing the model's own.
-            vectorizer_model: Pass in your own CountVectorizer from scikit-learn
+            vectorizer_model: Pass in your own CountVectorizer from scikit-learn. It is fitted on
+                              one joined string per topic, so `min_df` and `max_df` count topics
+                              rather than individual documents.
             ctfidf_model: Pass in your own c-TF-IDF model to update the representations
             representation_model: Pass in a model that fine-tunes the topic representations
                                   calculated through c-TF-IDF. Models from `bertopic.representation`
@@ -1605,6 +1609,8 @@ class BERTopic:
         renumber: bool = True,
     ) -> None:
         """Merge multiple topics into a single topic.
+
+        Each merged topic's embedding is the size-weighted average of the merged topics' embeddings.
 
         Arguments:
             docs: The documents you used when calling either `fit` or `fit_transform`
@@ -2462,7 +2468,7 @@ class BERTopic:
                         'serialization="safetensors", and load that folder instead. See '
                         "https://maartengr.github.io/BERTopic/migration.html#saved-models"
                     ) from error
-            if embedding_model:
+            if embedding_model is not None:
                 topic_model.embedding_model = select_backend(embedding_model, verbose=topic_model.verbose)
             return topic_model
 
@@ -3046,6 +3052,20 @@ class BERTopic:
         if partial_fit:
             X = self.vectorizer_model.partial_fit(documents).update_bow(documents)
         elif fit:
+            nr_topics = len(documents)
+            min_df = getattr(self.vectorizer_model, "min_df", 1)
+            max_df = getattr(self.vectorizer_model, "max_df", 1.0)
+            min_count = min_df * nr_topics if isinstance(min_df, (float, np.floating)) else min_df
+            max_count = max_df * nr_topics if isinstance(max_df, (float, np.floating)) else max_df
+            real = (int, float, np.integer, np.floating)
+            if (isinstance(min_count, real) and not isinstance(min_df, bool) and min_count > 1) or (
+                isinstance(max_count, real) and not isinstance(max_df, bool) and max_count < nr_topics
+            ):
+                logger.warning(
+                    f"`vectorizer_model` is fitted on {nr_topics} joined topic documents, not individual "
+                    f"documents, so `min_df={min_df}` and `max_df={max_df}` count topics and can drop "
+                    "topic-specific words. Use `max_features` to limit vocabulary size instead."
+                )
             X = self.vectorizer_model.fit_transform(documents)
         else:
             X = self.vectorizer_model.transform(documents)
