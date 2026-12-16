@@ -490,7 +490,7 @@ def save_ctfidf_config(model, path):
     }
 
     with path.open("w") as f:
-        json.dump(config, f, indent=2)
+        json.dump(config, f, indent=2, cls=NumpyEncoder)
 
 
 def save_config(model, path: str, embedding_model):

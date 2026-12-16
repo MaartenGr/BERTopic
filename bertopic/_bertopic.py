@@ -1770,7 +1770,7 @@ class BERTopic:
 
         # Reuse passed embeddings, or embed only the rows belonging to the split topics
         if corpus.embeddings is None:
-            if self.embedding_model is None:
+            if self.embedding_model is None or type(self.embedding_model) is BaseEmbedder:
                 raise ValueError(
                     "Pass `embeddings` or instantiate BERTopic with an `embedding_model` to split a topic."
                 )

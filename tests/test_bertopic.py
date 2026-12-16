@@ -1093,3 +1093,39 @@ def test_load_pickle_keeps_falsy_embedding_model(tmp_path):
     assert not bool(embedder)
     loaded = BERTopic.load(str(path), embedding_model=embedder)
     assert loaded.embedding_model is embedder
+
+
+def test_save_safetensors_with_max_features_round_trips(tmp_path):
+    """`save_ctfidf=True` serializes `np.int64` vocabulary indices produced by `max_features`."""
+    from sklearn.feature_extraction.text import CountVectorizer
+
+    docs, topics, embeddings = _mixed_topic_corpus()
+    model = BERTopic(
+        umap_model=BaseDimensionalityReduction(),
+        hdbscan_model=BaseCluster(),
+        vectorizer_model=CountVectorizer(max_features=20),
+    ).fit(docs, embeddings=embeddings, y=topics)
+
+    save_dir = tmp_path / "model_dir"
+    model.save(str(save_dir), serialization="safetensors", save_ctfidf=True, save_embedding_model=False)
+    loaded = BERTopic.load(str(save_dir))
+    loaded.topics.check()
+    assert loaded.vectorizer_model.max_features == 20
+    assert len(loaded.vectorizer_model.vocabulary_) == 20
+    assert all(type(index) is int for index in loaded.vectorizer_model.vocabulary_.values())
+
+
+def test_split_topics_without_embeddings_rejects_placeholder_embedder(tmp_path):
+    """A safetensors model loaded without an embedding model raises ValueError on unembedded splits."""
+    docs, topics, embeddings = _mixed_topic_corpus()
+    model = BERTopic(umap_model=BaseDimensionalityReduction(), hdbscan_model=BaseCluster()).fit(
+        docs, embeddings=embeddings, y=topics
+    )
+    save_dir = tmp_path / "model_dir"
+    model.save(str(save_dir), serialization="safetensors", save_ctfidf=True, save_embedding_model=False)
+    loaded = BERTopic.load(str(save_dir))
+    before = list(loaded.topics_)
+
+    with pytest.raises(ValueError, match="embedding"):
+        loaded.split_topics(docs, 0, nr_topics=2)
+    assert loaded.topics_ == before

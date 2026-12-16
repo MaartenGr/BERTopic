@@ -476,7 +476,8 @@ def test_multimodal_merge_reruns_media_representation_only_for_merged_topic():
     assert model._topics[1].representations["Media"] is untouched_media
 
 
-def test_keybert_inspired_requires_embedding_model(tmp_path):
+@pytest.mark.parametrize("serialization", ["pickle", "safetensors"])
+def test_keybert_inspired_requires_embedding_model(tmp_path, serialization):
     """`KeyBERTInspired` raises a clear ValueError when a model has no `embedding_model` attached."""
     from bertopic.representation import KeyBERTInspired
 
@@ -485,10 +486,12 @@ def test_keybert_inspired_requires_embedding_model(tmp_path):
     model = BERTopic(umap_model=BaseDimensionalityReduction(), hdbscan_model=BaseCluster())
     model.fit(docs, embeddings=embeddings, y=[0, 0, 1, 1])
 
-    path = tmp_path / "model.pkl"
-    model.save(str(path), serialization="pickle", save_embedding_model=False)
+    path = tmp_path / ("model.pkl" if serialization == "pickle" else "model_dir")
+    save_kwargs = {"serialization": serialization, "save_embedding_model": False}
+    if serialization == "safetensors":
+        save_kwargs["save_ctfidf"] = True
+    model.save(str(path), **save_kwargs)
     loaded = BERTopic.load(str(path))
-    assert loaded.embedding_model is None
 
     with pytest.raises(ValueError, match=r"BERTopic\.load"):
         loaded.update_topics(docs, representation_model=KeyBERTInspired())
