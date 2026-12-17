@@ -1021,7 +1021,7 @@ class BERTopic:
         docs: list[str],
         images: list | None = None,
         topics: list[int] | None = None,
-        top_n_words: int = 10,
+        top_n_words: int | None = None,
         n_gram_range: tuple[int, int] | None = None,
         vectorizer_model: CountVectorizer = None,
         ctfidf_model: ClassTfidfTransformer = None,
@@ -1049,9 +1049,10 @@ class BERTopic:
             code: The source code you used when calling either `fit` or `fit_transform`
             topics: A list of topics where each topic is related to a document in `docs`.
                     Use this variable to change or map the topics.
-            top_n_words: The number of words per topic to extract. Setting this
-                         too high can negatively impact topic embeddings as topics
-                         are typically best represented by at most 10 words.
+            top_n_words: The number of words per topic to extract. Keeps the model's
+                         current value when omitted. Setting this too high can negatively
+                         impact topic embeddings as topics are typically best represented
+                         by at most 10 words.
             n_gram_range: The n-gram range for a new CountVectorizer, replacing the model's own.
             vectorizer_model: Pass in your own CountVectorizer from scikit-learn. It is fitted on
                               one joined string per topic, so `min_df` and `max_df` count topics
@@ -1090,11 +1091,15 @@ class BERTopic:
         check_is_fitted(self)
 
         # Update models
+        old_top_n_words = self.top_n_words
+        if top_n_words is None:
+            top_n_words = old_top_n_words
+        if top_n_words < 1:
+            raise ValueError("`top_n_words` must be at least 1.")
         if top_n_words > 100:
             logger.warning(
                 "Note that extracting more than 100 words from a sparse can slow down computation quite a bit."
             )
-        old_top_n_words = self.top_n_words
         self.top_n_words = top_n_words
         if n_gram_range:
             vectorizer_model = vectorizer_model or CountVectorizer(ngram_range=n_gram_range)
@@ -1479,9 +1484,8 @@ class BERTopic:
                           of labels as there are topics. This must be ordered
                           from the topic with the lowest ID to the highest ID,
                           including topic -1 if it exists.
-                          If a dictionary of `topic ID`: `topic_label`, it can have
-                          any number of topics as it will only map the topics found
-                          in the dictionary.
+                          If a dictionary of `topic ID`: `topic_label`, it can cover
+                          any subset of existing topics; only those topics are updated.
 
         Examples:
         First, we define our topic labels with `.generate_topic_labels` in which
@@ -1517,10 +1521,11 @@ class BERTopic:
         sorted_topics = list(self._topics)  # sorted by ID
 
         if isinstance(topic_labels, dict):
+            missing = [topic_id for topic_id in topic_labels if topic_id not in self._topics.topics]
+            if missing:
+                raise ValueError(f"Unknown topic ID(s): {missing}")
             for topic_id, label in topic_labels.items():
-                selected_topic = self._topics.get(topic_id)
-                if selected_topic is not None:
-                    selected_topic.custom_label = label
+                self._topics[topic_id].custom_label = label
 
         elif isinstance(topic_labels, list):
             if len(topic_labels) != len(sorted_topics):
@@ -1650,19 +1655,31 @@ class BERTopic:
         check_is_fitted(self)
         check_documents_type(docs)
 
-        # Build mapping: all topics map to themselves, except merged topics map to target
-        mapping = {topic: topic for topic in set(self.topics_)}
-        if isinstance(topics_to_merge[0], int):
-            for topic in sorted(topics_to_merge):
-                mapping[topic] = topics_to_merge[0]
-        elif isinstance(topics_to_merge[0], Iterable):
-            for topic_group in sorted(topics_to_merge):
-                for topic in topic_group:
-                    mapping[topic] = topic_group[0]
+        # Normalize and validate merge groups, mapping each topic to the first ID in its group
+        if len(topics_to_merge) == 0:
+            raise ValueError("`topics_to_merge` cannot be empty.")
+        if isinstance(topics_to_merge[0], (int, np.integer)) and not isinstance(topics_to_merge[0], bool):
+            groups = [list(topics_to_merge)]
+        elif isinstance(topics_to_merge[0], Iterable) and not isinstance(topics_to_merge[0], (str, bytes)):
+            groups = [list(group) for group in topics_to_merge]
         else:
             raise ValueError(
                 "Make sure that `topics_to_merge` is either a list of topics or a list of list of topics."
             )
+
+        mapping = {topic_id: topic_id for topic_id in self._topics.topics}
+        seen: set[int] = set()
+        for group in groups:
+            if len(group) < 2:
+                raise ValueError(f"Each merge group needs at least 2 topic IDs, got {group}.")
+            for topic_id in group:
+                if isinstance(topic_id, bool) or topic_id not in self._topics.topics:
+                    raise ValueError(f"Topic {topic_id} does not exist.")
+                topic_id = int(topic_id)
+                if topic_id in seen:
+                    raise ValueError(f"Topic {topic_id} appears more than once in `topics_to_merge`.")
+                seen.add(topic_id)
+                mapping[topic_id] = int(group[0])
 
         # Build Corpus BEFORE merge with current topic embeddings so that after merge
         # the mean embedding produces a size-weighted average.
@@ -1833,8 +1850,16 @@ class BERTopic:
         ```
         """
         check_is_fitted(self)
+        topic_ids = (
+            [topics_to_delete] if isinstance(topics_to_delete, (int, np.integer)) else list(topics_to_delete)
+        )
+        if -1 in topic_ids:
+            raise ValueError("Cannot delete the outlier topic (-1).")
+        missing = [topic_id for topic_id in topic_ids if topic_id not in self._topics.topics]
+        if missing:
+            raise ValueError(f"Unknown topic ID(s): {missing}")
 
-        self._topics.delete(topics_to_delete)
+        self._topics.delete(topic_ids)
         if renumber:
             self._topics.sort_by_frequency()
 

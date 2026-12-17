@@ -14,6 +14,29 @@ if TYPE_CHECKING:
     from bertopic import BERTopic
 
 
+def match_outlier_embeddings(
+    topic_model: "BERTopic", outlier_embeddings: np.ndarray
+) -> tuple[list[int], np.ndarray]:
+    """Match each outlier embedding to its closest non-outlier topic by cosine similarity.
+
+    Arguments:
+        topic_model: A fitted BERTopic instance with at least one non-outlier topic.
+        outlier_embeddings: A 2-D array of embeddings for the outlier documents.
+
+    Returns:
+        A tuple of `(best_topics, best_scores)` giving the closest topic ID and
+        its cosine similarity for each row in `outlier_embeddings`.
+    """
+    topic_ids = topic_model._topics.topic_ids(outliers=False)
+    if not topic_ids:
+        raise ValueError("No non-outlier topics to assign outliers to.")
+    topic_embeddings = np.asarray([topic_model._topics[topic_id].embedding for topic_id in topic_ids])
+    similarity = cosine_similarity(outlier_embeddings, topic_embeddings)
+    best_columns = np.argmax(similarity, axis=1)
+    best_scores = similarity[np.arange(len(similarity)), best_columns]
+    return [topic_ids[int(column)] for column in best_columns], best_scores
+
+
 def reduce_outliers(
     topic_model: "BERTopic",
     documents: list[str],
@@ -126,6 +149,8 @@ def reduce_outliers(
 
     # Every strategy scores the topics other than the outlier topic, one column each, in topic ID order
     topic_ids = topic_model._topics.topic_ids(outliers=False)
+    if not topic_ids:
+        raise ValueError("No non-outlier topics to assign outliers to.")
 
     # Reduce outliers by extracting most likely topics through the topic-term probability matrix,
     # leaving out the outlier column
@@ -176,13 +201,12 @@ def reduce_outliers(
         else:
             corpus = Corpus.from_inputs(documents, images=images, audio=audio, video=video, code=code)
             outlier_embeddings = topic_model._embed_corpus(corpus.get_corpus_by_indices(outlier_ids))
-        similarity = cosine_similarity(
-            outlier_embeddings, topic_model.topic_embeddings_[topic_model._outliers :]
-        )
-
         # Update topics
-        similarity[similarity < threshold] = 0
-        outlier_topics = iter([topic_ids[np.argmax(sim)] if sum(sim) > 0 else -1 for sim in similarity])
+        best_topics, best_scores = match_outlier_embeddings(topic_model, outlier_embeddings)
+        outlier_topics = iter(
+            topic_id if score >= threshold and score > 0 else -1
+            for topic_id, score in zip(best_topics, best_scores)
+        )
         new_topics = [topic if topic != -1 else next(outlier_topics) for topic in topics]
 
     return new_topics

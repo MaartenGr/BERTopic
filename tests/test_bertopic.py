@@ -1129,3 +1129,54 @@ def test_split_topics_without_embeddings_rejects_placeholder_embedder(tmp_path):
     with pytest.raises(ValueError, match="embedding"):
         loaded.split_topics(docs, 0, nr_topics=2)
     assert loaded.topics_ == before
+
+
+def test_update_topics_keeps_top_n_words_when_omitted():
+    docs, topics, embeddings = _mixed_topic_corpus()
+    model = BERTopic(
+        top_n_words=6, umap_model=BaseDimensionalityReduction(), hdbscan_model=BaseCluster()
+    ).fit(docs, embeddings=embeddings, y=topics)
+
+    model.update_topics(docs, n_gram_range=(1, 2))
+    assert model.top_n_words == 6
+    assert "top_n_words" not in model.history_[-1]["params"]
+    with pytest.raises(ValueError, match="top_n_words"):
+        model.update_topics(docs, top_n_words=0)
+    assert model.top_n_words == 6
+
+
+def test_edit_methods_and_outliers_reject_invalid_topics():
+    from bertopic.backend._utils import DEFAULT_EMBEDDING_MODEL
+    from bertopic.variations._outliers import match_outlier_embeddings
+
+    assert DEFAULT_EMBEDDING_MODEL == "google/embeddinggemma-2"
+
+    docs, topics, embeddings = _mixed_topic_corpus()
+    model = BERTopic(umap_model=BaseDimensionalityReduction(), hdbscan_model=BaseCluster()).fit(
+        docs, embeddings=embeddings, y=topics
+    )
+    model.split_topics(docs, 0, nr_topics=2, embeddings=embeddings, renumber=False)
+    history_before = model.history_
+
+    for bad_merge in ([], [1], [1, 1], [[1, 2], [2, 3]], [1, 99], "12"):
+        with pytest.raises(ValueError):
+            model.merge_topics(docs, bad_merge)
+    for bad_delete in (-1, [-1], [99]):
+        with pytest.raises(ValueError):
+            model.delete_topics(bad_delete)
+    with pytest.raises(ValueError, match="99"):
+        model.set_topic_labels({1: "Valid", 99: "Missing"})
+    assert model.custom_labels_ is None
+    assert model.history_ == history_before
+
+    # match_outlier_embeddings respects topic ID gaps (topic 0 was split into 2 and 3)
+    target = model.topics[3].embedding[None, :]
+    matched_ids, scores = match_outlier_embeddings(model, target)
+    assert matched_ids == [3] and scores[0] == pytest.approx(1.0, abs=1e-5)
+
+    # All-outlier models raise a clear error instead of failing inside argmax
+    model.delete_topics(model.topics.topic_ids(outliers=False))
+    with pytest.raises(ValueError, match="No non-outlier topics"):
+        model.reduce_outliers(docs, model.topics_, strategy="embeddings", embeddings=embeddings)
+    with pytest.raises(ValueError, match="No non-outlier topics"):
+        match_outlier_embeddings(model, embeddings[:1])

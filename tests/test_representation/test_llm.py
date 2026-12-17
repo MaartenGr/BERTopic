@@ -387,8 +387,9 @@ def test_merge_topics_calls_the_llm_only_for_merged_topics(stand_in_clients):
     assert after_first[0] in after_second.values()
     assert after_second[-1] in {"LLM 7", "LLM 8"}
 
-    # Merging a single topic changes nothing and makes zero LLM calls
-    model.merge_topics(docs, [0])
+    # Merging a single topic is rejected and makes zero LLM calls
+    with pytest.raises(ValueError, match="at least 2"):
+        model.merge_topics(docs, [0])
     assert len(llm.prompts) == 9
 
 

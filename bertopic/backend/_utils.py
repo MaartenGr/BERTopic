@@ -11,6 +11,8 @@ from sklearn.pipeline import Pipeline as ScikitPipeline
 logger = MyLogger()
 logger.configure("WARNING")
 
+DEFAULT_EMBEDDING_MODEL = "google/embeddinggemma-2"
+
 languages = [
     "arabic",
     "bulgarian",
@@ -167,7 +169,7 @@ def select_backend(embedding_model, language: str | None = None, verbose: bool =
 
         # EmbeddingGemma 2's text model, without the image and audio encoders that only media needs
         return SentenceTransformerBackend(
-            "google/embeddinggemma-2", config_kwargs={"vision_config": None, "audio_config": None}
+            DEFAULT_EMBEDDING_MODEL, config_kwargs={"vision_config": None, "audio_config": None}
         )
 
     # A ModuleNotFoundError might be a lightweight installation
