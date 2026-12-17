@@ -1,5 +1,9 @@
-import pytest
 import copy
+import subprocess
+import sys
+import textwrap
+
+import pytest
 
 from bertopic import BERTopic
 
@@ -54,3 +58,64 @@ def test_no_plotly(model, request):
         assert isinstance(out, Figure) if Figure else False
     except ImportError as e:
         assert "Plotly is required to use" in str(e)
+
+
+def test_importing_bertopic_defers_heavy_dependencies(tmp_path):
+    # Shadow optional packages so missing and broken imports behave the same regardless of environment
+    stubs = {
+        "fastembed": "raise ModuleNotFoundError(\"No module named 'fastembed'\")",
+        "spacy": "raise ModuleNotFoundError(\"No module named 'spacy'\")",
+        "ollama": "raise AttributeError('broken ollama')",
+    }
+    for package, body in stubs.items():
+        package_dir = tmp_path / package
+        package_dir.mkdir()
+        (package_dir / "__init__.py").write_text(body)
+
+    script = textwrap.dedent(
+        f"""
+        import sys
+        sys.path.insert(0, {str(tmp_path)!r})
+
+        from bertopic import BERTopic
+        import bertopic.backend as backend
+        import bertopic.representation as representation
+        from bertopic._utils import NotInstalled
+
+        heavy = ("torch", "transformers", "sentence_transformers", "umap", "numba", "great_tables")
+        loaded = [name for name in heavy if name in sys.modules]
+        assert not loaded, f"Loaded on import: {{loaded}}"
+        assert isinstance(BERTopic, type)
+
+        for module in (backend, representation):
+            assert set(module.__all__) <= set(dir(module))
+            assert not hasattr(module, "DoesNotExist")
+        loaded = [name for name in heavy if name in sys.modules]
+        assert not loaded, f"Loaded by dir(): {{loaded}}"
+
+        assert isinstance(backend.FastEmbedBackend, NotInstalled)
+        assert "pip install fastembed" in backend.FastEmbedBackend.msg
+        assert isinstance(representation.PartOfSpeech, NotInstalled)
+        assert "pip install bertopic[spacy]" in representation.PartOfSpeech.msg
+        assert isinstance(representation.Ollama, NotInstalled)
+        assert "broken ollama" in representation.Ollama.msg
+
+        for export in (
+            backend.CohereBackend,
+            backend.MultiModalBackend,
+            representation.LangChain,
+            representation.TextGeneration,
+            representation.ZeroShotClassification,
+            representation.MultiModalRepresentation,
+        ):
+            assert isinstance(export, type), export
+
+        assert "MultiModalBackend" in backend.__dict__
+        assert "TextGeneration" in representation.__dict__
+        for module in (backend, representation):
+            for name in module.__all__:
+                getattr(module, name)
+        """
+    )
+    completed = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True)
+    assert completed.returncode == 0, completed.stderr

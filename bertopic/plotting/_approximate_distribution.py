@@ -3,13 +3,6 @@ import narwhals.stable.v2 as nw
 
 from bertopic._config import get_output
 
-try:
-    from great_tables import GT, loc, style  # noqa: F401
-
-    HAS_GREAT_TABLES = True
-except (ModuleNotFoundError, ImportError):
-    HAS_GREAT_TABLES = False
-
 
 def visualize_approximate_distribution(
     topic_model,
@@ -86,13 +79,15 @@ def visualize_approximate_distribution(
     )
 
     # Style the resulting dataframe using Great Tables
-    if HAS_GREAT_TABLES:
-        max_val = df.select(nw.max_horizontal(columns).alias("max"))["max"].max()
-        return (
-            GT(df.to_native())
-            .tab_stub(rowname_col="Topic")
-            .fmt_number(columns=columns, decimals=3)
-            .data_color(columns=columns, palette="Blues", domain=[0, max_val])
-        )
+    try:
+        from great_tables import GT
+    except (ModuleNotFoundError, ImportError):
+        return df.to_native()
 
-    return df.to_native()
+    max_val = df.select(nw.max_horizontal(columns).alias("max"))["max"].max()
+    return (
+        GT(df.to_native())
+        .tab_stub(rowname_col="Topic")
+        .fmt_number(columns=columns, decimals=3)
+        .data_color(columns=columns, palette="Blues", domain=[0, max_val])
+    )
