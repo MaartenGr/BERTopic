@@ -965,3 +965,13 @@ def test_representative_documents_are_not_truncated():
     topics.set_data(representative_documents={0: [long_document]})
 
     assert topics[0].to_info_dict()["Representative_Docs"] == [long_document]
+
+
+def test_contains_checks_integer_topic_ids():
+    """Membership checks match integer topic IDs and reject booleans and non-integers."""
+    topics = build_topics({-1: 2, 0: 3, 1: 4, 3: 1})
+
+    for present in (-1, 0, 1, 3, np.int64(-1), np.int64(3)):
+        assert present in topics
+    for absent in (2, 99, True, False, 0.0, "0", topics[0], [0]):
+        assert absent not in topics

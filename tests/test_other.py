@@ -77,6 +77,12 @@ def test_importing_bertopic_defers_heavy_dependencies(tmp_path):
         import sys
         sys.path.insert(0, {str(tmp_path)!r})
 
+        import bertopic
+        assert "bertopic._bertopic" not in sys.modules
+        assert "BERTopic" in dir(bertopic)
+        assert not hasattr(bertopic, "DoesNotExist")
+        assert "bertopic._bertopic" not in sys.modules
+
         from bertopic import BERTopic
         import bertopic.backend as backend
         import bertopic.representation as representation

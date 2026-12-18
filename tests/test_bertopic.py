@@ -1180,3 +1180,199 @@ def test_edit_methods_and_outliers_reject_invalid_topics():
         model.reduce_outliers(docs, model.topics_, strategy="embeddings", embeddings=embeddings)
     with pytest.raises(ValueError, match="No non-outlier topics"):
         match_outlier_embeddings(model, embeddings[:1])
+
+
+@pytest.mark.parametrize("clusterer_name", ["kmeans", "hdbscan"])
+def test_split_topics_keeps_in_memory_transform_working(clusterer_name):
+    """`transform` predicts new sub-topics after `split_topics`, and `undo` restores the clusterer."""
+    rng = np.random.default_rng(0)
+    space = np.array([1.0, 0.3, 0.0]) + rng.normal(scale=0.01, size=(6, 3))
+    hockey = np.array([1.0, -0.3, 0.0]) + rng.normal(scale=0.01, size=(6, 3))
+    garden = np.array([-1.0, 0.0, 1.0]) + rng.normal(scale=0.01, size=(10, 3))
+    embeddings = np.vstack([space, hockey, garden])
+    docs = (
+        [f"space rocket orbit launch {index}" for index in range(6)]
+        + [f"hockey puck rink skates {index}" for index in range(6)]
+        + [f"garden flower soil leaves {index}" for index in range(10)]
+    )
+    if clusterer_name == "kmeans":
+        clusterer = KMeans(n_clusters=2, n_init=10, random_state=42)
+    else:
+        hdbscan = pytest.importorskip("hdbscan")
+        embeddings = np.vstack([embeddings, [[0.0, 0.0, -5.0]]])
+        docs.append("unrelated stray noise text")
+        clusterer = hdbscan.HDBSCAN(min_cluster_size=8, min_samples=2, prediction_data=True)
+
+    model = BERTopic(umap_model=BaseDimensionalityReduction(), hdbscan_model=clusterer)
+    model.fit(docs, embeddings=embeddings)
+
+    # Confirm both sub-themes started in one non-outlier cluster distinct from the third group
+    parent_id = model.topics_[0]
+    assert parent_id != -1
+    assert set(model.topics_[:12]) == {parent_id}
+    assert set(model.topics_[12:22]) != {parent_id}
+    if clusterer_name == "kmeans":
+        assert -1 not in model.topics
+
+    new_ids = model.split_topics(docs, parent_id, nr_topics=2, embeddings=embeddings)
+    model.topics.check()
+
+    space_id, hockey_id, garden_id = model.topics_[0], model.topics_[6], model.topics_[12]
+    assert {space_id, hockey_id} == set(new_ids)
+    assert space_id != hockey_id
+
+    queries = np.array([[1.0, 0.3, 0.0], [1.0, -0.3, 0.0], [-1.0, 0.0, 1.0]])
+    predicted, _ = model.transform(["orbit", "puck", "soil"], embeddings=queries)
+    assert list(predicted) == [space_id, hockey_id, garden_id]
+    assert type(model.hdbscan_model) is BaseCluster
+    if clusterer_name == "kmeans":
+        assert -1 not in predicted
+
+    model.undo()
+    assert model.hdbscan_model is clusterer
+    restored, _ = model.transform(["orbit", "puck"], embeddings=queries[:2])
+    assert list(restored) == [parent_id, parent_id]
+
+
+def test_placeholder_embedder_guards_find_topics_and_reduce_outliers(tmp_path):
+    """A safetensors model loaded without an embedder fails cleanly when asked to embed."""
+    from bertopic.backend import BaseEmbedder
+
+    docs, topics, embeddings = _mixed_topic_corpus()
+    model = BERTopic(umap_model=BaseDimensionalityReduction(), hdbscan_model=BaseCluster()).fit(
+        docs, embeddings=embeddings, y=topics
+    )
+    save_dir = tmp_path / "model_dir"
+    model.save(str(save_dir), serialization="safetensors", save_ctfidf=True, save_embedding_model=False)
+    loaded = BERTopic.load(str(save_dir))
+    assert type(loaded.embedding_model) is BaseEmbedder
+
+    with pytest.raises(Exception, match="custom embeddings"):
+        loaded.find_topics("space")
+    with pytest.raises(ValueError, match="embedding_model"):
+        loaded.reduce_outliers(docs, loaded.topics_, strategy="embeddings")
+
+    reassigned = loaded.reduce_outliers(docs, loaded.topics_, strategy="embeddings", embeddings=embeddings)
+    assert -1 not in reassigned
+
+
+def test_update_topics_syncs_n_gram_range_and_undo_restores_it(tmp_path):
+    """`update_topics` keeps `n_gram_range` aligned with the vectorizer across save, rollback, and undo."""
+    from sklearn.feature_extraction.text import CountVectorizer
+
+    docs, topics, embeddings = _mixed_topic_corpus()
+    model = BERTopic(umap_model=BaseDimensionalityReduction(), hdbscan_model=BaseCluster()).fit(
+        docs, embeddings=embeddings, y=topics
+    )
+    assert model.n_gram_range == (1, 1)
+
+    model.update_topics(docs, n_gram_range=(1, 2))
+    assert model.n_gram_range == (1, 2)
+
+    save_dir = tmp_path / "model_dir"
+    model.save(str(save_dir), serialization="safetensors", save_ctfidf=True, save_embedding_model=False)
+    loaded = BERTopic.load(str(save_dir))
+    assert loaded.n_gram_range == (1, 2)
+    assert loaded.vectorizer_model.ngram_range == (1, 2)
+
+    model.update_topics(docs, vectorizer_model=CountVectorizer(ngram_range=(2, 2)))
+    assert model.n_gram_range == (2, 2)
+
+    with pytest.raises(ValueError):
+        model.update_topics(docs, n_gram_range=(3, 1))
+    assert model.n_gram_range == (2, 2)
+
+    model.undo()
+    assert model.n_gram_range == (1, 2)
+    model.undo()
+    assert model.n_gram_range == (1, 1)
+
+
+def test_edit_methods_reject_bool_empty_and_mixed_inputs():
+    """Invalid topic IDs, empty deletes, and mixed merge groups raise ValueError without mutating state."""
+    docs, topics, embeddings = _mixed_topic_corpus()
+    model = BERTopic(umap_model=BaseDimensionalityReduction(), hdbscan_model=BaseCluster()).fit(
+        docs, embeddings=embeddings, y=topics
+    )
+    model.split_topics(docs, 0, nr_topics=2, embeddings=embeddings, renumber=False)
+    model.hierarchical_topics(docs)
+    hierarchy_before = model._hierarchy
+    history_before = model.history_
+    assert hierarchy_before is not None
+
+    for bad_delete in (True, [True], [], [[1]], "1", b"\x01", 1.5):
+        with pytest.raises(ValueError):
+            model.delete_topics(bad_delete)
+    for bad_merge in ([1, [2, 3]], [[1, 2], 3], [True, 2], [[True, 2]], b"\x01\x02"):
+        with pytest.raises(ValueError):
+            model.merge_topics(docs, bad_merge)
+    for bad_labels in ({True: "One"}, {1.0: "One"}):
+        with pytest.raises(ValueError):
+            model.set_topic_labels(bad_labels)
+
+    assert model.custom_labels_ is None
+    assert model._hierarchy is hierarchy_before
+    assert model.history_ == history_before
+    assert model.topics.topic_ids() == [-1, 1, 2, 3]
+
+    model.delete_topics([np.int64(1)], renumber=False)
+    model.topics.check()
+    assert model.topics.topic_ids() == [-1, 2, 3]
+
+
+def test_edit_methods_accept_positional_arguments():
+    """Positional calls to `update_topics`, `merge_topics`, and `delete_topics` continue to bind."""
+    docs, topics, embeddings = _mixed_topic_corpus()
+    model = BERTopic(umap_model=BaseDimensionalityReduction(), hdbscan_model=BaseCluster()).fit(
+        docs, embeddings=embeddings, y=topics
+    )
+    model.split_topics(docs, 0, nr_topics=2, embeddings=embeddings)
+
+    model.update_topics(docs, None, list(model.topics_), 5)
+    assert model.top_n_words == 5
+    model.merge_topics(docs, [0, 1])
+    model.topics.check()
+    assert len(model.topics.topic_ids(outliers=False)) == 2
+    model.delete_topics([1])
+    model.topics.check()
+    assert len(model.topics.topic_ids(outliers=False)) == 1
+
+
+def test_edit_methods_work_with_polars_output():
+    """Topic edits, sorting, history, and undo return polars DataFrames when configured."""
+    import bertopic
+
+    polars = pytest.importorskip("polars")
+    docs, topics, embeddings = _mixed_topic_corpus()
+    model = BERTopic(umap_model=BaseDimensionalityReduction(), hdbscan_model=BaseCluster()).fit(
+        docs, embeddings=embeddings, y=topics
+    )
+
+    bertopic.set_output("polars")
+    try:
+        model.split_topics(docs, 0, nr_topics=2, embeddings=embeddings, renumber=False)
+        info = model.get_topic_info()
+        assert isinstance(info, polars.DataFrame)
+        assert isinstance(model.get_topic_freq(), polars.DataFrame)
+        assert isinstance(model.get_document_info(docs), polars.DataFrame)
+        assert info["Topic"].to_list() == [-1, 1, 2, 3]
+
+        model.set_topic_labels({2: "Subtopic"})
+        mapping = model.sort_topics()
+        sorted_info = model.get_topic_info()
+        assert isinstance(sorted_info, polars.DataFrame)
+        assert "CustomName" in sorted_info.columns
+        assert sorted_info["Topic"].to_list() == [-1, 0, 1, 2]
+        assert set(mapping.values()) == {-1, 0, 1, 2}
+
+        model.undo()
+        assert model.get_topic_info()["Topic"].to_list() == [-1, 1, 2, 3]
+        assert [entry["action"] for entry in model.history_] == [
+            "fit",
+            "split_topics",
+            "set_topic_labels",
+            "sort_topics",
+            "undo",
+        ]
+    finally:
+        bertopic.set_output("pandas")

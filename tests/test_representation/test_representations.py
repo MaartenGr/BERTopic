@@ -498,3 +498,27 @@ def test_keybert_inspired_requires_embedding_model(tmp_path, serialization):
 
     assert loaded.representation_model is None
     assert len(loaded.history_) == 1
+
+
+def test_mmr_with_placeholder_embedder_keeps_top_n_words(tmp_path):
+    """`MaximalMarginalRelevance` warns and keeps `top_n_words` on a placeholder `BaseEmbedder`."""
+    from bertopic.backend import BaseEmbedder
+
+    docs = [
+        "space rocket orbit shuttle launch",
+        "moon planet star galaxy comet",
+        "garden flower soil petal bloom",
+        "forest tree leaf root branch",
+    ]
+    embeddings = np.array([[1.0, 0.0], [0.9, 0.1], [0.0, 1.0], [0.1, 0.9]])
+    model = BERTopic(umap_model=BaseDimensionalityReduction(), hdbscan_model=BaseCluster())
+    model.fit(docs, embeddings=embeddings, y=[0, 0, 1, 1])
+
+    save_dir = tmp_path / "model_dir"
+    model.save(str(save_dir), serialization="safetensors", save_ctfidf=True, save_embedding_model=False)
+    loaded = BERTopic.load(str(save_dir))
+    assert type(loaded.embedding_model) is BaseEmbedder
+
+    with pytest.warns(UserWarning, match="embedding_model"):
+        loaded.update_topics(docs, representation_model=MaximalMarginalRelevance(top_n_words=3))
+    assert {len(words) for words in loaded.get_topics().values()} == {3}

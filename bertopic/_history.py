@@ -11,11 +11,25 @@ import numpy as np
 from bertopic._topics import TopicMapping
 
 _SKIP_PARAMS = {"self", "docs", "documents", "embeddings", "images", "audio", "video", "code", "topics"}
-_KEPT_ATTRS = ("representation_model", "top_n_words", "nr_topics", "_hierarchy")
+_KEPT_ATTRS = (
+    "representation_model",
+    "hdbscan_model",
+    "top_n_words",
+    "n_gram_range",
+    "nr_topics",
+    "_hierarchy",
+)
 
 
 def to_json(value: Any) -> Any:
-    """Convert a method argument into a compact JSON-safe value."""
+    """Convert a method argument into a compact JSON-safe value.
+
+    Arguments:
+        value: Any argument value passed to a tracked edit method.
+
+    Returns:
+        A JSON-serializable value, or the value's class name for arbitrary objects.
+    """
     if value is None or isinstance(value, (bool, int, float, str)):
         return value
     if isinstance(value, (np.bool_, np.integer, np.floating, np.str_)):
@@ -28,7 +42,14 @@ def to_json(value: Any) -> Any:
 
 
 def _snapshot(model: Any) -> dict[str, Any]:
-    """Copy mutable topic and vectorizer shells while sharing arrays that are only ever rebound."""
+    """Copy mutable topic and vectorizer shells while sharing arrays that are only ever rebound.
+
+    Arguments:
+        model: A fitted BERTopic instance.
+
+    Returns:
+        A dictionary of attribute names and shallow-copied values for rollback or undo.
+    """
     topics = model._topics
     copied_topics = {
         topic_id: replace(topic, representations=topic.representations.copy())
@@ -49,7 +70,14 @@ def _snapshot(model: Any) -> dict[str, Any]:
 
 
 def track_edit(method):
-    """Snapshot state before a fitted-model edit, roll back on error, and record the step."""
+    """Snapshot state before a fitted-model edit, roll back on error, and record the step.
+
+    Arguments:
+        method: A BERTopic edit method to wrap.
+
+    Returns:
+        The wrapped method with its original call signature preserved.
+    """
     signature = inspect.signature(method)
 
     @wraps(method)
@@ -57,6 +85,7 @@ def track_edit(method):
         if not self._topics:
             return method(self, *args, **kwargs)
 
+        # Snapshot before mutating so a failed edit leaves the model unchanged
         bound = signature.bind(self, *args, **kwargs).arguments
         state = _snapshot(self)
         try:
@@ -65,11 +94,13 @@ def track_edit(method):
             vars(self).update(state)
             raise
 
+        # Record compact JSON-safe arguments and omit raw corpus inputs
         params = {
             name: to_json(value)
             for name, value in bound.items()
             if name not in _SKIP_PARAMS and value is not None
         }
+        # Summarize topic reassignments, split outputs, and renumbered counts
         if bound.get("topics") is not None:
             previous, current = state["_topics"].predictions, self._topics.predictions
             params["moved_documents"] = (
@@ -82,6 +113,7 @@ def track_edit(method):
         elif method.__name__ == "sort_topics":
             params["renumbered"] = sum(old != new for old, new in result.items())
 
+        # Save the undo snapshot and append the step to the model history
         self._snapshots.append((method.__name__, state))
         self._topics.record(method.__name__, params)
         return result

@@ -567,6 +567,14 @@ class Topics:
             raise KeyError(f"Topic ID {topic_id} not found.")
         return self.topics[topic_id]
 
+    def __contains__(self, topic_id: object) -> bool:
+        """Check whether a topic ID exists."""
+        return (
+            isinstance(topic_id, (int, np.integer))
+            and not isinstance(topic_id, bool)
+            and int(topic_id) in self.topics
+        )
+
     def __iter__(self):
         """Iterate over all topics."""
         sorted_ids = sorted(self.topics.keys())

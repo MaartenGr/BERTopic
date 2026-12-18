@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 
 from bertopic._corpus import Corpus
 from bertopic._utils import check_vectorizer_is_fitted
+from bertopic.backend import BaseEmbedder
 
 if TYPE_CHECKING:
     from bertopic import BERTopic
@@ -188,9 +189,11 @@ def reduce_outliers(
 
     # Reduce outliers by finding the most similar topic embeddings
     elif strategy.lower() == "embeddings":
-        if topic_model.embedding_model is None and embeddings is None:
+        if embeddings is None and (
+            topic_model.embedding_model is None or type(topic_model.embedding_model) is BaseEmbedder
+        ):
             raise ValueError(
-                "To use this strategy, you will need to pass a model to `embedding_model`"
+                "To use this strategy, you will need to pass a model to `embedding_model` "
                 "when instantiating BERTopic."
             )
         outlier_ids = [index for index, topic in enumerate(topics) if topic == -1]

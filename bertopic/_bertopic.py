@@ -993,7 +993,7 @@ class BERTopic:
         Note that the search query is typically more accurate if the
         search_term consists of a phrase or multiple words.
         """
-        if self.embedding_model is None:
+        if self.embedding_model is None or type(self.embedding_model) is BaseEmbedder:
             raise Exception("This method can only be used if you did not use custom embeddings.")
 
         # The outlier topic holds what fits no topic, so it is not a topic to find
@@ -1104,6 +1104,8 @@ class BERTopic:
         if n_gram_range:
             vectorizer_model = vectorizer_model or CountVectorizer(ngram_range=n_gram_range)
         self.vectorizer_model = vectorizer_model or self.vectorizer_model
+        if vectorizer_model is not None and hasattr(self.vectorizer_model, "ngram_range"):
+            self.n_gram_range = self.vectorizer_model.ngram_range
         self.ctfidf_model = ctfidf_model or self.ctfidf_model
         self.representation_model = representation_model or self.representation_model
 
@@ -1521,7 +1523,7 @@ class BERTopic:
         sorted_topics = list(self._topics)  # sorted by ID
 
         if isinstance(topic_labels, dict):
-            missing = [topic_id for topic_id in topic_labels if topic_id not in self._topics.topics]
+            missing = [topic_id for topic_id in topic_labels if topic_id not in self._topics]
             if missing:
                 raise ValueError(f"Unknown topic ID(s): {missing}")
             for topic_id, label in topic_labels.items():
@@ -1658,9 +1660,14 @@ class BERTopic:
         # Normalize and validate merge groups, mapping each topic to the first ID in its group
         if len(topics_to_merge) == 0:
             raise ValueError("`topics_to_merge` cannot be empty.")
-        if isinstance(topics_to_merge[0], (int, np.integer)) and not isinstance(topics_to_merge[0], bool):
+        if not isinstance(topics_to_merge, (str, bytes)) and all(
+            isinstance(topic_id, (int, np.integer)) and not isinstance(topic_id, bool)
+            for topic_id in topics_to_merge
+        ):
             groups = [list(topics_to_merge)]
-        elif isinstance(topics_to_merge[0], Iterable) and not isinstance(topics_to_merge[0], (str, bytes)):
+        elif not isinstance(topics_to_merge, (str, bytes)) and all(
+            isinstance(group, Iterable) and not isinstance(group, (str, bytes)) for group in topics_to_merge
+        ):
             groups = [list(group) for group in topics_to_merge]
         else:
             raise ValueError(
@@ -1673,7 +1680,7 @@ class BERTopic:
             if len(group) < 2:
                 raise ValueError(f"Each merge group needs at least 2 topic IDs, got {group}.")
             for topic_id in group:
-                if isinstance(topic_id, bool) or topic_id not in self._topics.topics:
+                if topic_id not in self._topics:
                     raise ValueError(f"Topic {topic_id} does not exist.")
                 topic_id = int(topic_id)
                 if topic_id in seen:
@@ -1720,7 +1727,9 @@ class BERTopic:
         Clusters the L2-normalized document embeddings of each target topic with K-Means,
         replaces each target topic with its new sub-topics, optionally renumbers topics by
         frequency, recomputes c-TF-IDF globally once, and refreshes representation models and
-        representative documents only for the new sub-topics.
+        representative documents only for the new sub-topics. Replaces `hdbscan_model` with
+        `BaseCluster()` so `transform` assigns new documents by cosine similarity to the
+        updated topic embeddings.
 
         Arguments:
             docs: The documents used when calling `fit` or `fit_transform`.
@@ -1812,8 +1821,9 @@ class BERTopic:
                 predictions[row_index] = next_id + int(sub_label)
             next_id += count
 
-        # Update Topics, optionally renumber by frequency, and refresh only the new sub-topics
+        # Update Topics, switch transform to topic-embedding similarity, and refresh only new sub-topics
         self._topics.assign(predictions, probabilities=None)
+        self.hdbscan_model = BaseCluster()
         created_topics = {
             topic_id: [self._topics[new_id] for new_id in new_ids if new_id in self._topics.topics]
             for topic_id, new_ids in created_ids.items()
@@ -1850,16 +1860,21 @@ class BERTopic:
         ```
         """
         check_is_fitted(self)
-        topic_ids = (
-            [topics_to_delete] if isinstance(topics_to_delete, (int, np.integer)) else list(topics_to_delete)
-        )
-        if -1 in topic_ids:
+        if isinstance(topics_to_delete, (int, np.integer)):
+            topic_ids = [topics_to_delete]
+        elif isinstance(topics_to_delete, Iterable) and not isinstance(topics_to_delete, (str, bytes)):
+            topic_ids = list(topics_to_delete)
+        else:
+            raise ValueError("`topics_to_delete` must be a topic ID or a list of topic IDs.")
+        if not topic_ids:
+            raise ValueError("`topics_to_delete` cannot be empty.")
+        if any(isinstance(topic_id, (int, np.integer)) and topic_id == -1 for topic_id in topic_ids):
             raise ValueError("Cannot delete the outlier topic (-1).")
-        missing = [topic_id for topic_id in topic_ids if topic_id not in self._topics.topics]
+        missing = [topic_id for topic_id in topic_ids if topic_id not in self._topics]
         if missing:
             raise ValueError(f"Unknown topic ID(s): {missing}")
 
-        self._topics.delete(topic_ids)
+        self._topics.delete([int(topic_id) for topic_id in topic_ids])
         if renumber:
             self._topics.sort_by_frequency()
 
@@ -3299,7 +3314,15 @@ class BERTopic:
         return topic_representations
 
     def _merge_and_sort(self, mapping: dict[int, int], renumber: bool = True) -> set[int]:
-        """Merge topics according to `mapping`, optionally sort by frequency, and return changed IDs."""
+        """Merge topics according to `mapping`, optionally sort by frequency, and return changed IDs.
+
+        Arguments:
+            mapping: Mapping from each current topic ID to its target topic ID.
+            renumber: Whether to renumber topics by frequency after merging.
+
+        Returns:
+            The final topic IDs created or modified by merging.
+        """
         counts = Counter(mapping.values())
         merged_targets = {
             new_id
@@ -3353,7 +3376,15 @@ class BERTopic:
         return changed_topics
 
     def _reduce_to_n_topics(self, use_ctfidf: bool = False) -> set[int]:
-        """Merge topics down to self.nr_topics and return the final IDs of merged topics."""
+        """Merge topics down to `self.nr_topics` and return the final IDs of merged topics.
+
+        Arguments:
+            use_ctfidf: Whether to calculate distances between topics based on c-TF-IDF
+                        embeddings. If False, semantic embeddings are used.
+
+        Returns:
+            The final topic IDs created or modified by merging.
+        """
         # The outlier and zero-shot topics are never merged, since the user named the zero-shot ones
         nr_kept = self._outliers + sum(topic.topic_type == TopicType.ZERO_SHOT for topic in self._topics)
         nr_clusters = self.nr_topics - nr_kept
@@ -3388,7 +3419,15 @@ class BERTopic:
         return self._merge_and_sort(mappings)
 
     def _auto_reduce_topics(self, use_ctfidf: bool = False) -> set[int]:
-        """Merge similar topics automatically using HDBSCAN and return the final IDs of merged topics."""
+        """Merge similar topics automatically using HDBSCAN and return the final IDs of merged topics.
+
+        Arguments:
+            use_ctfidf: Whether to calculate distances between topics based on c-TF-IDF
+                        embeddings. If False, semantic embeddings are used.
+
+        Returns:
+            The final topic IDs created or modified by merging.
+        """
         # The outlier and zero-shot topics are never merged, since the user named the zero-shot ones,
         # and sorting puts them first, even after merge_models
         self._topics.sort_by_frequency()
