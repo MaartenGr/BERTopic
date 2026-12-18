@@ -634,6 +634,27 @@ def test_round_trip_preserves_the_width_of_an_all_zero_c_tf_idf_row():
     assert restored.c_tf_idf.shape == (2, 2)
 
 
+def test_round_trip_preserves_history():
+    """History entries survive both full and disk serialization, and older dicts default to empty."""
+    topics = build_topics({-1: 2, 0: 4, 1: 3})
+    topics.record("fit", {"nr_documents": 9})
+    topics.record("merge_topics", {"topics_to_merge": [0, 1]})
+    assert topics.history[0] == {
+        "action": "fit",
+        "params": {"nr_documents": 9},
+        "nr_topics": 2,
+        "nr_outliers": 2,
+    }
+
+    for full in (False, True):
+        restored = Topics.from_dict(topics.to_dict(full=full))
+        assert restored.history == topics.history
+
+    without_history = topics.to_dict(full=False)
+    del without_history["history"]
+    assert Topics.from_dict(without_history).history == []
+
+
 def test_hierarchy_round_trip_preserves_node_data():
     """Hierarchy nodes keep their embeddings and c-TF-IDF through serialisation."""
     hierarchy = TopicHierarchy(n_leaves=1)
@@ -944,3 +965,13 @@ def test_representative_documents_are_not_truncated():
     topics.set_data(representative_documents={0: [long_document]})
 
     assert topics[0].to_info_dict()["Representative_Docs"] == [long_document]
+
+
+def test_contains_checks_integer_topic_ids():
+    """Membership checks match integer topic IDs and reject booleans and non-integers."""
+    topics = build_topics({-1: 2, 0: 3, 1: 4, 3: 1})
+
+    for present in (-1, 0, 1, 3, np.int64(-1), np.int64(3)):
+        assert present in topics
+    for absent in (2, 99, True, False, 0.0, "0", topics[0], [0]):
+        assert absent not in topics

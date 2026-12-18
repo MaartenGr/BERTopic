@@ -192,6 +192,9 @@ vectorizer_model = CountVectorizer(min_df=10)
 topic_model.update_topics(docs, vectorizer_model=vectorizer_model)
 ```
 
+!!! note
+    BERTopic fits `CountVectorizer` on one joined string per topic, so `min_df` and `max_df` count topics rather than individual documents. Setting `min_df` above 1 can therefore drop words that only appear in a few topics. To limit the vocabulary size without dropping topic-specific words, you can use `max_features` instead.
+
 With the following topic representation:
 
 ```python
@@ -209,7 +212,7 @@ With the following topic representation:
 10	9	174	9_audio_condition_stereo_asking
 ```
 
-As you can see, the output is nearly the same which is what we would like to achieve. All words that appear less than 10 times are now removed
+As you can see, the output is nearly the same which is what we would like to achieve. All words that appear in fewer than 10 topics are now removed
 from our topic-term matrix (i.e., `c-TF-IDF` matrix) which drastically lowers the matrix in size.
 
 

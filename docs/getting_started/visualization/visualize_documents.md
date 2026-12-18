@@ -132,7 +132,7 @@ df
 <br><br>
 
 !!! note
-     To get the styled table for `.visualize_approximate_distribution` you will need to have Great Tables installed. If you do not have this installed, a plain polars DataFrame will be returned instead. You can install Great Tables via `pip install great_tables`
+     To get the styled table for `.visualize_approximate_distribution` you will need to have Great Tables installed. If you do not have this installed, a plain DataFrame will be returned instead. You can install Great Tables via `pip install great_tables`
 
 !!! note
     The distribution of the probabilities does not give an indication to

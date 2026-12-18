@@ -3,6 +3,7 @@ import numpy as np
 from packaging import version
 from scipy.sparse import csr_matrix
 from sklearn.metrics.pairwise import cosine_similarity
+from bertopic.backend import BaseEmbedder
 from bertopic.representation._base import BaseRepresentation
 from bertopic._topics import Keywords
 from bertopic._corpus import Corpus
@@ -91,6 +92,12 @@ class KeyBERTInspired(BaseRepresentation):
         Returns:
             updated_topics: Updated topic representations
         """
+        if topic_model.embedding_model is None or type(topic_model.embedding_model) is BaseEmbedder:
+            raise ValueError(
+                "KeyBERTInspired requires an `embedding_model` on the BERTopic model. "
+                "Pass `embedding_model` to `BERTopic(...)` or `BERTopic.load(path, embedding_model=...)`."
+            )
+
         # We extract the top n representative documents per class
         _, representative_docs, repr_doc_indices, _ = topic_model._extract_representative_docs(
             c_tf_idf=c_tf_idf,

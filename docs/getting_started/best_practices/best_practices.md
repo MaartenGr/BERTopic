@@ -97,6 +97,8 @@ from sklearn.feature_extraction.text import CountVectorizer
 vectorizer_model = CountVectorizer(stop_words="english", min_df=2, ngram_range=(1, 2))
 ```
 
+Note that BERTopic fits the `CountVectorizer` on one joined string per topic, so `min_df` and `max_df` count topics rather than individual documents. Setting `min_df=2` drops words that appear in only one topic, so keep `min_df=1` and use `max_features` if you want to limit the vocabulary size while keeping topic-specific words.
+
 ## **Additional Representations**
 Previously, we have tuned the default representation but there are quite a number of [other topic representations](https://maartengr.github.io/BERTopic/getting_started/representation/representation.html) in BERTopic that we can choose from. From [KeyBERTInspired](https://maartengr.github.io/BERTopic/getting_started/representation/representation.html#keybertinspired) and [PartOfSpeech](https://maartengr.github.io/BERTopic/getting_started/representation/representation.html#partofspeech), to [OpenAI's ChatGPT](https://maartengr.github.io/BERTopic/getting_started/representation/llm.html#chatgpt) and [open-source](https://maartengr.github.io/BERTopic/getting_started/representation/llm.html#langchain) alternatives, many representations are possible.
 

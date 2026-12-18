@@ -57,7 +57,7 @@ def topics_per_class(
                                   costly.
 
     Returns:
-        topics_per_class: A polars DataFrame with columns:
+        topics_per_class: A DataFrame with columns:
             - Topic: The topic ID
             - Words: The top words for the topic in this class
             - Frequency: The number of documents for the topic in this class
@@ -105,7 +105,7 @@ def topics_per_class(
 
 
 def _topics_per_class_to_dataframe(topics_dict: dict[str | int, Topics]) -> IntoDataFrame:
-    """Convert topics per class dictionary to a polars DataFrame.
+    """Convert topics per class dictionary to a DataFrame.
 
     Arguments:
         topics_dict: Dictionary mapping class labels to Topics objects.

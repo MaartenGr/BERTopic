@@ -130,7 +130,7 @@ def test_documents_reach_the_model_whole(embedding_model):
 
 
 def test_text_only_input_does_not_take_the_image_branch(embedding_model):
-    """`Corpus.images` is an empty list rather than None, which used to reach `np.mean`."""
+    """Text-only rows have no images in `media`, which used to reach `np.mean`."""
     topic_model = BERTopic(embedding_model=MultiModalBackend(embedding_model))
 
     embeddings = topic_model._embed_corpus(Corpus.from_inputs(documents=["first", "second"]))

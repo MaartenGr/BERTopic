@@ -22,6 +22,9 @@ from bertopic._config import get_output
 import scipy.sparse as sp
 
 
+from collections import Counter, defaultdict, deque
+from copy import deepcopy
+from dataclasses import replace
 from pathlib import Path
 from functools import wraps
 from packaging import version
@@ -55,7 +58,7 @@ except (ImportError, ModuleNotFoundError):
 
 from sklearn.preprocessing import normalize
 from sklearn import __version__ as sklearn_version
-from sklearn.cluster import AgglomerativeClustering
+from sklearn.cluster import AgglomerativeClustering, KMeans
 from sklearn.decomposition import PCA
 from sklearn.metrics.pairwise import cosine_similarity
 from sklearn.feature_extraction.text import CountVectorizer, TfidfTransformer
@@ -71,6 +74,7 @@ from bertopic.representation import BaseRepresentation
 from bertopic.representation._base import TextConverter
 from bertopic._topics import Keywords, Media, Topics, TopicRepresentation, TopicHierarchy, TopicType
 from bertopic._corpus import Corpus, Modality
+from bertopic._history import to_json, track_edit
 from bertopic.cluster._utils import hdbscan_delegator, is_supported_hdbscan
 from bertopic._utils import (
     MyLogger,
@@ -224,6 +228,8 @@ class BERTopic:
                            NOTE: You can also pass in any clustering algorithm as long as it has
                            `.fit` and `.predict` functions along with the `.labels_` variable.
             vectorizer_model: Pass in a custom `CountVectorizer` instead of the default model.
+                              It is fitted on one joined string per topic, so `min_df` and `max_df`
+                              count topics rather than individual documents.
             ctfidf_model: Pass in a custom ClassTfidfTransformer instead of the default model.
             representation_model: Pass in a model that fine-tunes the topic representations
                                   calculated through c-TF-IDF. Models from `bertopic.representation`
@@ -297,11 +303,17 @@ class BERTopic:
         # Track topics complete with metadata
         self._topics: Topics = Topics()
         self._hierarchy: TopicHierarchy | None = None
+        self._snapshots: deque[tuple[str, dict[str, Any]]] = deque(maxlen=20)
 
         if verbose:
             logger.set_level("DEBUG")
         else:
             logger.set_level("WARNING")
+
+    @property
+    def history_(self) -> list[dict[str, Any]]:
+        """The recorded sequence of operations that produced the current topics."""
+        return deepcopy(self._topics.history)
 
     @property
     def hierarchy_(self) -> IntoDataFrame | None:
@@ -496,27 +508,28 @@ class BERTopic:
         corpus = self._reduce_dimensionality(corpus)
 
         # Zero-shot Topic Modeling
-        corpus, zeroshot_docs = zeroshot.zeroshot_tm(self, corpus)
+        cluster_corpus, zeroshot_assignments = zeroshot.zeroshot_tm(self, corpus)
 
         # 3) Cluster reduced embeddings
-        corpus = self._cluster_embeddings(corpus)
+        self._cluster_embeddings(cluster_corpus)
 
         # Combine zero-shot topics with clustered topics
-        corpus = zeroshot.combine_zeroshot_topics(self, corpus, zeroshot_docs)
+        zeroshot.combine_zeroshot_topics(self, cluster_corpus, zeroshot_assignments)
 
         # Let converters describe their own modality in text, since c-TF-IDF needs words
         corpus = self._convert_media_to_text(corpus)
 
         # 4/5/6) Process text documents
         self._extract_representations(corpus, verbose=self.verbose, fine_tune=not self.nr_topics)
-        corpus = self._reduce_topics(corpus)
+        self._reduce_topics(corpus, update_all=True)
         self._save_representative_docs(corpus)
 
         # With zero-shot topics, probability will come from cosine similarity, and the HDBSCAN model will be removed
-        corpus = zeroshot.update_probabilities(topic_model=self, corpus=corpus, zeroshot_docs=zeroshot_docs)
+        zeroshot.update_probabilities(self, corpus, zeroshot_assignments)
 
-        # Assign to public attributes
-        self._data = corpus
+        self._snapshots.clear()
+        self._topics.history = []
+        self._topics.record("fit", {"nr_documents": len(corpus), "nr_topics": to_json(self.nr_topics)})
 
         return self._topics.predictions, self._topics.probabilities
 
@@ -797,14 +810,15 @@ class BERTopic:
 
         # Reduce dimensionality and cluster
         corpus = self._reduce_dimensionality(corpus, partial_fit=True)
-        corpus = self._cluster_embeddings(corpus, partial_fit=True)
+        topics = self._cluster_embeddings(corpus, partial_fit=True)
 
         # Use cluster labels directly as topic IDs, adding this batch's rows to those of earlier batches
-        self._topics.assign(self._topics.predictions + list(corpus.topics))
+        self._topics.assign(self._topics.predictions + topics)
 
         # Update topic representations. Every topic keeps a row, in topic ID order, including topics
         # missing from this batch
-        grouped = corpus.group_documents_by_topic()
+        batch = replace(corpus, topics=topics)
+        grouped = batch.group_documents_by_topic()
         documents_per_topic = {topic_id: grouped.get(topic_id, " ") for topic_id in self._topics.topic_ids()}
 
         c_tf_idf, words = self._c_tf_idf(documents_per_topic, partial_fit=True)
@@ -818,10 +832,12 @@ class BERTopic:
             calculate_aspects=False,
         )
         self._topics.set_data(representations={"Main": topic_representations})
-        self._create_topic_vectors(corpus)
+        self._create_topic_vectors(batch)
 
         # A hierarchy made earlier describes topics that may no longer exist
         self._hierarchy = None
+        self._snapshots.clear()
+        self._topics.record("partial_fit", {"nr_documents": len(batch)})
 
         return self
 
@@ -977,7 +993,7 @@ class BERTopic:
         Note that the search query is typically more accurate if the
         search_term consists of a phrase or multiple words.
         """
-        if self.embedding_model is None:
+        if self.embedding_model is None or type(self.embedding_model) is BaseEmbedder:
             raise Exception("This method can only be used if you did not use custom embeddings.")
 
         # The outlier topic holds what fits no topic, so it is not a topic to find
@@ -999,12 +1015,13 @@ class BERTopic:
 
         return similar_topics, similarity
 
+    @track_edit
     def update_topics(
         self,
         docs: list[str],
         images: list | None = None,
         topics: list[int] | None = None,
-        top_n_words: int = 10,
+        top_n_words: int | None = None,
         n_gram_range: tuple[int, int] | None = None,
         vectorizer_model: CountVectorizer = None,
         ctfidf_model: ClassTfidfTransformer = None,
@@ -1032,11 +1049,14 @@ class BERTopic:
             code: The source code you used when calling either `fit` or `fit_transform`
             topics: A list of topics where each topic is related to a document in `docs`.
                     Use this variable to change or map the topics.
-            top_n_words: The number of words per topic to extract. Setting this
-                         too high can negatively impact topic embeddings as topics
-                         are typically best represented by at most 10 words.
+            top_n_words: The number of words per topic to extract. Keeps the model's
+                         current value when omitted. Setting this too high can negatively
+                         impact topic embeddings as topics are typically best represented
+                         by at most 10 words.
             n_gram_range: The n-gram range for a new CountVectorizer, replacing the model's own.
-            vectorizer_model: Pass in your own CountVectorizer from scikit-learn
+            vectorizer_model: Pass in your own CountVectorizer from scikit-learn. It is fitted on
+                              one joined string per topic, so `min_df` and `max_df` count topics
+                              rather than individual documents.
             ctfidf_model: Pass in your own c-TF-IDF model to update the representations
             representation_model: Pass in a model that fine-tunes the topic representations
                                   calculated through c-TF-IDF. Models from `bertopic.representation`
@@ -1071,6 +1091,11 @@ class BERTopic:
         check_is_fitted(self)
 
         # Update models
+        old_top_n_words = self.top_n_words
+        if top_n_words is None:
+            top_n_words = old_top_n_words
+        if top_n_words < 1:
+            raise ValueError("`top_n_words` must be at least 1.")
         if top_n_words > 100:
             logger.warning(
                 "Note that extracting more than 100 words from a sparse can slow down computation quite a bit."
@@ -1079,25 +1104,45 @@ class BERTopic:
         if n_gram_range:
             vectorizer_model = vectorizer_model or CountVectorizer(ngram_range=n_gram_range)
         self.vectorizer_model = vectorizer_model or self.vectorizer_model
+        if vectorizer_model is not None and hasattr(self.vectorizer_model, "ngram_range"):
+            self.n_gram_range = self.vectorizer_model.ngram_range
         self.ctfidf_model = ctfidf_model or self.ctfidf_model
         self.representation_model = representation_model or self.representation_model
 
         # Without embeddings, approximate each document's embedding by that of its current topic, as
         # merge_topics does, so that topic embeddings follow the documents that change topic. Documents
         # the model was not fitted on have no current topic, so they count as their new one
-        fitted = topics is None or len(topics) == len(self.topics_)
+        old_topics = self.topics_
+        fitted = topics is None or len(topics) == len(old_topics)
         if embeddings is None:
-            current_topics = self.topics_ if fitted else topics
+            current_topics = old_topics if fitted else topics
             topic_embeddings = {topic.id: topic.embedding for topic in self._topics}
             embeddings = np.array([topic_embeddings[topic_id] for topic_id in current_topics])
 
-        # Determine topic assignments
-        topics = self.topics_ if topics is None else topics
-        same_topics = set(topics) == set(self._topics.topic_ids())
+        # Rerun representation models only on moved topics unless settings changed
+        settings_changed = (
+            topics is None
+            or not fitted
+            or top_n_words != old_top_n_words
+            or any(
+                arg is not None
+                for arg in (n_gram_range, vectorizer_model, ctfidf_model, representation_model)
+            )
+        )
+        new_topics = old_topics if topics is None else topics
+        same_topics = set(new_topics) == set(self._topics.topic_ids())
 
         # Move documents between topics. Fitted probabilities only describe the documents and topics they
         # were fitted on, so they are kept only while both stay the same
-        self._topics.assign(topics, self._topics.probabilities if fitted and same_topics else None)
+        self._topics.assign(new_topics, self._topics.probabilities if fitted and same_topics else None)
+        changed_topics = None
+        if not settings_changed:
+            changed_topics = {
+                topic_id
+                for old, new in zip(old_topics, self._topics.predictions)
+                if old != new
+                for topic_id in (old, new)
+            } & set(self._topics.topic_ids())
 
         corpus = Corpus.from_inputs(
             documents=docs,
@@ -1105,12 +1150,11 @@ class BERTopic:
             audio=audio,
             video=video,
             code=code,
-            topics=np.array(topics),
             embeddings=embeddings,
         )
 
-        self._extract_representations(corpus, fine_tune=True)
-        self._save_representative_docs(corpus)
+        self._extract_representations(corpus, fine_tune=True, changed_topics=changed_topics)
+        self._save_representative_docs(corpus, changed_topics=changed_topics)
 
     def get_topics(self, full: bool = False) -> dict[str, tuple[str, float]]:
         """Return topics with top n words and their c-TF-IDF score.
@@ -1430,6 +1474,7 @@ class BERTopic:
 
         return _tree("." + "\n", root)
 
+    @track_edit
     def set_topic_labels(self, topic_labels: list[str] | dict[int, str]) -> None:
         """Set custom topic labels in your fitted BERTopic model.
 
@@ -1441,9 +1486,8 @@ class BERTopic:
                           of labels as there are topics. This must be ordered
                           from the topic with the lowest ID to the highest ID,
                           including topic -1 if it exists.
-                          If a dictionary of `topic ID`: `topic_label`, it can have
-                          any number of topics as it will only map the topics found
-                          in the dictionary.
+                          If a dictionary of `topic ID`: `topic_label`, it can cover
+                          any subset of existing topics; only those topics are updated.
 
         Examples:
         First, we define our topic labels with `.generate_topic_labels` in which
@@ -1479,10 +1523,11 @@ class BERTopic:
         sorted_topics = list(self._topics)  # sorted by ID
 
         if isinstance(topic_labels, dict):
+            missing = [topic_id for topic_id in topic_labels if topic_id not in self._topics]
+            if missing:
+                raise ValueError(f"Unknown topic ID(s): {missing}")
             for topic_id, label in topic_labels.items():
-                selected_topic = self._topics.get(topic_id)
-                if selected_topic is not None:
-                    selected_topic.custom_label = label
+                self._topics[topic_id].custom_label = label
 
         elif isinstance(topic_labels, list):
             if len(topic_labels) != len(sorted_topics):
@@ -1558,6 +1603,7 @@ class BERTopic:
 
         return topic_labels
 
+    @track_edit
     def merge_topics(
         self,
         docs: list[str],
@@ -1567,8 +1613,11 @@ class BERTopic:
         audio: list | None = None,
         video: list | None = None,
         code: list[str] | None = None,
+        renumber: bool = True,
     ) -> None:
         """Merge multiple topics into a single topic.
+
+        Each merged topic's embedding is the size-weighted average of the merged topics' embeddings.
 
         Arguments:
             docs: The documents you used when calling either `fit` or `fit_transform`
@@ -1584,6 +1633,9 @@ class BERTopic:
             video: A list of paths to the video used when calling either
                    `fit` or `fit_transform`.
             code: The source code used when calling either `fit` or `fit_transform`.
+            renumber: Whether to renumber topics by frequency after merging. Set to
+                      `False` to keep untouched topic IDs in place; each merged group
+                      keeps its first listed ID.
 
         Examples:
         If you want to merge topics 1, 2, and 3:
@@ -1605,23 +1657,39 @@ class BERTopic:
         check_is_fitted(self)
         check_documents_type(docs)
 
-        # Build mapping: all topics map to themselves, except merged topics map to target
-        mapping = {topic: topic for topic in set(self.topics_)}
-        if isinstance(topics_to_merge[0], int):
-            for topic in sorted(topics_to_merge):
-                mapping[topic] = topics_to_merge[0]
-        elif isinstance(topics_to_merge[0], Iterable):
-            for topic_group in sorted(topics_to_merge):
-                for topic in topic_group:
-                    mapping[topic] = topic_group[0]
+        # Normalize and validate merge groups, mapping each topic to the first ID in its group
+        if len(topics_to_merge) == 0:
+            raise ValueError("`topics_to_merge` cannot be empty.")
+        if not isinstance(topics_to_merge, (str, bytes)) and all(
+            isinstance(topic_id, (int, np.integer)) and not isinstance(topic_id, bool)
+            for topic_id in topics_to_merge
+        ):
+            groups = [list(topics_to_merge)]
+        elif not isinstance(topics_to_merge, (str, bytes)) and all(
+            isinstance(group, Iterable) and not isinstance(group, (str, bytes)) for group in topics_to_merge
+        ):
+            groups = [list(group) for group in topics_to_merge]
         else:
             raise ValueError(
                 "Make sure that `topics_to_merge` is either a list of topics or a list of list of topics."
             )
 
-        # Build Corpus BEFORE merge with current topic assignments and embeddings.
-        # This ensures embeddings correspond to original topics, so after merge
-        # the mean embedding correctly produces a weighted average.
+        mapping = {topic_id: topic_id for topic_id in self._topics.topics}
+        seen: set[int] = set()
+        for group in groups:
+            if len(group) < 2:
+                raise ValueError(f"Each merge group needs at least 2 topic IDs, got {group}.")
+            for topic_id in group:
+                if topic_id not in self._topics:
+                    raise ValueError(f"Topic {topic_id} does not exist.")
+                topic_id = int(topic_id)
+                if topic_id in seen:
+                    raise ValueError(f"Topic {topic_id} appears more than once in `topics_to_merge`.")
+                seen.add(topic_id)
+                mapping[topic_id] = int(group[0])
+
+        # Build Corpus BEFORE merge with current topic embeddings so that after merge
+        # the mean embedding produces a size-weighted average.
         topic_embeddings = {topic.id: topic.embedding for topic in self._topics}
         doc_embeddings = np.array([topic_embeddings[topic_id] for topic_id in self.topics_])
         corpus = Corpus.from_inputs(
@@ -1630,29 +1698,160 @@ class BERTopic:
             audio=audio,
             video=video,
             code=code,
-            topics=np.array(self.topics_),
             embeddings=doc_embeddings,
         )
 
-        # Merge topics (updates topic IDs and cumulative mapping)
-        self._topics.merge(mapping)
+        # Merge topics (updates topic IDs and cumulative mapping) and optionally sort by frequency
+        changed_topics = self._merge_and_sort(mapping, renumber=renumber)
 
-        # Map corpus topics to match merged state and then sort by frequency
-        self._topics.sort_by_frequency()
-        corpus.topics, corpus.probabilities = self._topics.predictions, self._topics.probabilities
+        # Recalculate c-TF-IDF globally and rerun representation models only on merged topics
+        self._extract_representations(corpus, changed_topics=changed_topics)
+        self._save_representative_docs(corpus, changed_topics=changed_topics)
 
-        # Recalculate representations from merged documents
-        self._extract_representations(corpus)
-        self._save_representative_docs(corpus)
+    @track_edit
+    def split_topics(
+        self,
+        docs: list[str],
+        topics_to_split: int | dict[int, int],
+        nr_topics: int = 2,
+        embeddings: np.ndarray | None = None,
+        *,
+        images: list | None = None,
+        audio: list | None = None,
+        video: list | None = None,
+        code: list[str] | None = None,
+        renumber: bool = True,
+    ) -> list[int] | dict[int, list[int]]:
+        """Split one or more topics into sub-topics in a single pass.
 
-    def delete_topics(self, topics_to_delete: list[int] | int) -> None:
+        Clusters the L2-normalized document embeddings of each target topic with K-Means,
+        replaces each target topic with its new sub-topics, optionally renumbers topics by
+        frequency, recomputes c-TF-IDF globally once, and refreshes representation models and
+        representative documents only for the new sub-topics. Replaces `hdbscan_model` with
+        `BaseCluster()` so `transform` assigns new documents by cosine similarity to the
+        updated topic embeddings.
+
+        Arguments:
+            docs: The documents used when calling `fit` or `fit_transform`.
+            topics_to_split: Either a single topic ID to split (including `-1` to cluster
+                             outliers) or a dictionary mapping each topic ID to its number of
+                             sub-topics.
+            nr_topics: Number of sub-topics when `topics_to_split` is a single topic ID
+                       (at least 2). Ignored when `topics_to_split` is a dictionary.
+            embeddings: Optional precomputed embeddings for `docs`. When omitted, only the
+                        documents belonging to the split topics are embedded.
+            images: Images used when calling `fit` or `fit_transform`.
+            audio: Audio paths used when calling `fit` or `fit_transform`.
+            video: Video paths used when calling `fit` or `fit_transform`.
+            code: Source code used when calling `fit` or `fit_transform`.
+            renumber: Whether to renumber topics by frequency after splitting. Set to
+                      `False` to keep untouched topic IDs in place and give the new
+                      sub-topics fresh IDs above the current maximum.
+
+        Returns:
+            The sorted new topic IDs when `topics_to_split` is an integer, or a dictionary
+            mapping each original topic ID to its sorted new topic IDs.
+
+        Examples:
+        ```python
+        new_topic_ids = topic_model.split_topics(docs, 0, nr_topics=3)
+        batch_ids = topic_model.split_topics(docs, {0: 3, 4: 2}, renumber=False)
+        ```
+        """
+        check_is_fitted(self)
+        check_documents_type(docs)
+        is_batch = isinstance(topics_to_split, dict)
+        raw_splits = list(topics_to_split.items()) if is_batch else [(topics_to_split, nr_topics)]
+        if not raw_splits:
+            raise ValueError("`topics_to_split` cannot be empty.")
+
+        splits = {}
+        for topic_id, count in raw_splits:
+            is_int = isinstance(topic_id, (int, np.integer)) and not isinstance(topic_id, bool)
+            if not is_int or int(topic_id) not in self._topics.topics:
+                raise ValueError(f"Topic {topic_id} does not exist.")
+            if isinstance(count, bool) or not isinstance(count, (int, np.integer)) or count < 2:
+                raise ValueError("`nr_topics` must be an integer of at least 2.")
+            splits[int(topic_id)] = int(count)
+
+        corpus = Corpus.from_inputs(
+            documents=docs, images=images, audio=audio, video=video, code=code, embeddings=embeddings
+        )
+        predictions = list(self._topics.predictions)
+        if len(corpus) != len(predictions):
+            raise ValueError(
+                f"Number of documents ({len(corpus)}) does not match fitted topics ({len(predictions)})."
+            )
+
+        members = {topic_id: [] for topic_id in splits}
+        for index, topic_id in enumerate(predictions):
+            if topic_id in members:
+                members[topic_id].append(index)
+        for topic_id, count in splits.items():
+            nr_members = len(members[topic_id])
+            if nr_members < count:
+                raise ValueError(
+                    f"Topic {topic_id} has {nr_members} document(s) and cannot be split into {count}."
+                )
+
+        # Reuse passed embeddings, or embed only the rows belonging to the split topics
+        if corpus.embeddings is None:
+            if self.embedding_model is None or type(self.embedding_model) is BaseEmbedder:
+                raise ValueError(
+                    "Pass `embeddings` or instantiate BERTopic with an `embedding_model` to split a topic."
+                )
+            target_indices = sorted(index for indices in members.values() for index in indices)
+            target_embeddings = self._embed_corpus(
+                corpus.get_corpus_by_indices(target_indices), verbose=self.verbose
+            )
+            topic_embeddings = {topic_obj.id: topic_obj.embedding for topic_obj in self._topics}
+            doc_embeddings = np.array([topic_embeddings[topic_id] for topic_id in predictions])
+            doc_embeddings[target_indices] = target_embeddings
+            corpus.embeddings = doc_embeddings
+
+        # Cluster L2-normalized member embeddings and assign fresh topic IDs
+        next_id = max(self._topics.topic_ids(), default=-1) + 1
+        created_ids = {}
+        for topic_id, count in splits.items():
+            sub_labels = KMeans(n_clusters=count, n_init=10, random_state=42).fit_predict(
+                normalize(corpus.embeddings[members[topic_id]], norm="l2")
+            )
+            created_ids[topic_id] = list(range(next_id, next_id + count))
+            for row_index, sub_label in zip(members[topic_id], sub_labels):
+                predictions[row_index] = next_id + int(sub_label)
+            next_id += count
+
+        # Update Topics, switch transform to topic-embedding similarity, and refresh only new sub-topics
+        self._topics.assign(predictions, probabilities=None)
+        self.hdbscan_model = BaseCluster()
+        created_topics = {
+            topic_id: [self._topics[new_id] for new_id in new_ids if new_id in self._topics.topics]
+            for topic_id, new_ids in created_ids.items()
+        }
+        if renumber:
+            self._topics.sort_by_frequency()
+        final_ids = {
+            topic_id: sorted(topic_obj.id for topic_obj in topic_objs)
+            for topic_id, topic_objs in created_topics.items()
+        }
+        changed_topics = {new_id for new_ids in final_ids.values() for new_id in new_ids}
+
+        self._extract_representations(corpus, changed_topics=changed_topics)
+        self._save_representative_docs(corpus, changed_topics=changed_topics)
+        return final_ids if is_batch else next(iter(final_ids.values()))
+
+    @track_edit
+    def delete_topics(self, topics_to_delete: list[int] | int, *, renumber: bool = True) -> None:
         """Delete topics from the topic model.
 
         The deleted topics will be mapped to -1 (outlier topic). Document predictions
-        for deleted topics become -1. Remaining topics are renumbered by frequency.
+        for deleted topics become -1. Remaining topics are renumbered by frequency
+        unless `renumber=False`.
 
         Arguments:
             topics_to_delete: List of topic IDs to delete or a single topic ID.
+            renumber: Whether to renumber remaining topics by frequency after deleting.
+                      Set to `False` to keep their existing IDs in place.
 
         Examples:
         ```python
@@ -1661,13 +1860,54 @@ class BERTopic:
         ```
         """
         check_is_fitted(self)
+        if isinstance(topics_to_delete, (int, np.integer)):
+            topic_ids = [topics_to_delete]
+        elif isinstance(topics_to_delete, Iterable) and not isinstance(topics_to_delete, (str, bytes)):
+            topic_ids = list(topics_to_delete)
+        else:
+            raise ValueError("`topics_to_delete` must be a topic ID or a list of topic IDs.")
+        if not topic_ids:
+            raise ValueError("`topics_to_delete` cannot be empty.")
+        if any(isinstance(topic_id, (int, np.integer)) and topic_id == -1 for topic_id in topic_ids):
+            raise ValueError("Cannot delete the outlier topic (-1).")
+        missing = [topic_id for topic_id in topic_ids if topic_id not in self._topics]
+        if missing:
+            raise ValueError(f"Unknown topic ID(s): {missing}")
 
-        self._topics.delete(topics_to_delete)
-        self._topics.sort_by_frequency()
+        self._topics.delete([int(topic_id) for topic_id in topic_ids])
+        if renumber:
+            self._topics.sort_by_frequency()
 
         # A hierarchy made earlier describes topics that may no longer exist
         self._hierarchy = None
 
+    @track_edit
+    def sort_topics(self) -> dict[int, int]:
+        """Renumber topics by descending frequency and return the old-to-new ID mapping.
+
+        The outlier topic stays at -1, zero-shot topics stay first in their current
+        order, and normal topics are numbered consecutively from largest to smallest.
+        Each topic keeps its representations, custom label, and embedding.
+
+        Returns:
+            A mapping from each previous topic ID to its new topic ID.
+
+        Examples:
+        ```python
+        topic_model.delete_topics([2], renumber=False)
+        topic_model.set_topic_labels({0: "Space", 1: "Sports", 3: "Cooking"})
+        mapping = topic_model.sort_topics()
+        ```
+        """
+        check_is_fitted(self)
+        before = {topic.id: topic for topic in self._topics}
+        self._topics.sort_by_frequency()
+
+        # A hierarchy made earlier uses the previous topic IDs
+        self._hierarchy = None
+        return {old_id: topic.id for old_id, topic in before.items()}
+
+    @track_edit
     def reduce_topics(
         self,
         docs: list[str],
@@ -1724,8 +1964,7 @@ class BERTopic:
 
         self.nr_topics = nr_topics
 
-        # Build Corpus with current topic assignments
-        # Add embedings by duplicating the topic embedding for each document
+        # Build Corpus with current topic embeddings duplicated per document
         topic_embeddings = {topic.id: topic.embedding for topic in self._topics}
         doc_embeddings = np.array([topic_embeddings[topic_id] for topic_id in self.topics_])
         corpus = Corpus.from_inputs(
@@ -1734,18 +1973,43 @@ class BERTopic:
             audio=audio,
             video=video,
             code=code,
-            topics=np.array(self.topics_),
             embeddings=doc_embeddings,
         )
 
         # Reduce number of topics
-        corpus = self._reduce_topics(corpus, use_ctfidf)
-        self._save_representative_docs(corpus)
+        changed_topics = self._reduce_topics(corpus, use_ctfidf)
+        self._save_representative_docs(corpus, changed_topics=changed_topics)
 
         # TODO: Check if zeroshot probabilities need to be updated
         # corpus = zeroshot.update_probabilities(topic_model=self, corpus=corpus, zeroshot_docs=zeroshot_docs)
 
         return self
+
+    def undo(self) -> dict[str, Any]:
+        """Restore topics and vectorizer state from before the last edit.
+
+        Up to 20 lightweight snapshots are kept in memory and never saved to disk.
+        The reverted step stays in `history_` alongside an `"undo"` entry so the
+        full trajectory remains visible.
+
+        Returns:
+            The recorded `"undo"` history entry naming the reverted action.
+
+        Examples:
+        ```python
+        topic_model.merge_topics(docs, [0, 1])
+        topic_model.undo()
+        ```
+        """
+        check_is_fitted(self)
+        if not self._snapshots:
+            raise ValueError("Nothing to undo.")
+
+        action, state = self._snapshots.pop()
+        history = self._topics.history
+        vars(self).update(state)
+        self._topics.history = history
+        return deepcopy(self._topics.record("undo", {"reverted": action}))
 
     @wraps(plotting.visualize_topics)
     def visualize_topics(
@@ -2154,13 +2418,15 @@ class BERTopic:
                 # set to a value higher than 1
                 self.vectorizer_model.stop_words_ = None
 
+                # Keep in-memory undo snapshots out of pickled files so saves stay lean
+                snapshots, embedding_model = self._snapshots, self.embedding_model
+                self._snapshots = deque(maxlen=snapshots.maxlen)
                 if not save_embedding_model:
-                    embedding_model = self.embedding_model
                     self.embedding_model = None
+                try:
                     joblib.dump(self, file)
-                    self.embedding_model = embedding_model
-                else:
-                    joblib.dump(self, file)
+                finally:
+                    self._snapshots, self.embedding_model = snapshots, embedding_model
         elif serialization == "safetensors" or serialization == "pytorch":
             # Directory
             save_directory = Path(path)
@@ -2242,7 +2508,7 @@ class BERTopic:
                         'serialization="safetensors", and load that folder instead. See '
                         "https://maartengr.github.io/BERTopic/migration.html#saved-models"
                     ) from error
-            if embedding_model:
+            if embedding_model is not None:
                 topic_model.embedding_model = select_backend(embedding_model, verbose=topic_model.verbose)
             return topic_model
 
@@ -2337,6 +2603,10 @@ class BERTopic:
             verbose = any(m.verbose for m in models)
             merged_model.embedding_model = select_backend(embedding_model, verbose=verbose)
 
+        merged_model._topics.history = []
+        merged_model._topics.record(
+            "merge_models", {"nr_models": len(models), "min_similarity": float(min_similarity)}
+        )
         return merged_model
 
     def push_to_hf_hub(
@@ -2500,12 +2770,18 @@ class BERTopic:
 
     def _convert_media_to_text(self, corpus: Corpus) -> Corpus:
         """Let each converter turn the rows of its own modality into text for c-TF-IDF."""
+        annotated = (
+            replace(corpus, topics=self._topics.predictions)
+            if corpus.topics is None and self._topics.predictions
+            else corpus
+        )
         for model in self._flatten_representation_models():
             if isinstance(model, TextConverter):
                 kinds = ", ".join(sorted(modality.value for modality in model.modalities))
                 logger.info(f"Media - Converting {kinds} to text. This might take a while.")
-                corpus = model.to_text(corpus)
+                annotated = model.to_text(annotated)
                 logger.info("Media - Completed ✓")
+        corpus.documents = annotated.documents
         return corpus
 
     def _reduce_dimensionality(
@@ -2560,7 +2836,7 @@ class BERTopic:
 
         return corpus
 
-    def _cluster_embeddings(self, corpus: Corpus, partial_fit: bool = False) -> Corpus:
+    def _cluster_embeddings(self, corpus: Corpus, partial_fit: bool = False) -> list[int]:
         """Cluster UMAP reduced embeddings with HDBSCAN.
 
         Arguments:
@@ -2568,10 +2844,10 @@ class BERTopic:
             partial_fit: Whether to run `partial_fit` for online learning
 
         Returns:
-            data: The data containing topic assignments
+            predictions: Topic IDs assigned to each row in `corpus`
         """
         if len(corpus) == 0:
-            return corpus
+            return []
 
         logger.info("Cluster - Start clustering the reduced embeddings")
         corpus.umap_embeddings = corpus.umap_embeddings.astype(np.float32, copy=False)
@@ -2579,43 +2855,38 @@ class BERTopic:
         # Fit cluster model
         if partial_fit:
             self.hdbscan_model = self.hdbscan_model.partial_fit(corpus.umap_embeddings)
-            corpus.topics = self.hdbscan_model.labels_
-        else:
-            try:
-                self.hdbscan_model.fit(corpus.umap_embeddings, y=corpus.y)
-            except TypeError:
-                self.hdbscan_model.fit(corpus.umap_embeddings)
+            logger.info("Cluster - Completed \u2713")
+            return [int(label) for label in self.hdbscan_model.labels_]
 
-            try:
-                corpus.topics = self.hdbscan_model.labels_
-            except AttributeError:
-                corpus.topics = corpus.y
+        try:
+            self.hdbscan_model.fit(corpus.umap_embeddings, y=corpus.y)
+        except TypeError:
+            self.hdbscan_model.fit(corpus.umap_embeddings)
+
+        try:
+            labels = self.hdbscan_model.labels_
+        except AttributeError:
+            labels = corpus.y
 
         # Extract probabilities in the cluster model's own label order
+        probabilities = None
         if hasattr(self.hdbscan_model, "probabilities_"):
-            corpus.probabilities = self.hdbscan_model.probabilities_
+            probabilities = self.hdbscan_model.probabilities_
 
             if self.calculate_probabilities and is_supported_hdbscan(self.hdbscan_model):
-                corpus.probabilities = hdbscan_delegator(self.hdbscan_model, "all_points_membership_vectors")
+                probabilities = hdbscan_delegator(self.hdbscan_model, "all_points_membership_vectors")
 
                 # HDBSCAN gives a column per cluster and none for outliers, whose share is
                 # therefore whatever is left over. Column 0 then lines up with topic -1.
-                if -1 in corpus.topics:
-                    outlier_probabilities = 1 - np.sum(corpus.probabilities, axis=1)
-                    corpus.probabilities = np.hstack(
-                        [outlier_probabilities.reshape(-1, 1), corpus.probabilities]
-                    )
+                if -1 in labels:
+                    outlier_probabilities = 1 - np.sum(probabilities, axis=1)
+                    probabilities = np.hstack([outlier_probabilities.reshape(-1, 1), probabilities])
 
         # Hand the rows to Topics, which owns them from here on, and renumber by frequency
-        if not partial_fit:
-            self._topics = (
-                Topics().initialize(corpus.topics, probabilities=corpus.probabilities).sort_by_frequency()
-            )
-            corpus.topics, corpus.probabilities = self._topics.predictions, self._topics.probabilities
-
+        self._topics = Topics().initialize(labels, probabilities=probabilities).sort_by_frequency()
         logger.info("Cluster - Completed \u2713")
 
-        return corpus
+        return self._topics.predictions
 
     def _is_zeroshot(self):
         """Check whether zero-shot topic modeling is possible.
@@ -2630,6 +2901,7 @@ class BERTopic:
         corpus: Corpus,
         verbose: bool = False,
         fine_tune: bool = True,
+        changed_topics: set[int] | None = None,
     ):
         """Extract topics from the clusters using a class-based TF-IDF.
 
@@ -2638,6 +2910,7 @@ class BERTopic:
             verbose: Whether to log the process of extracting topics
             fine_tune: If True, the topic representation will be fine-tuned using representation models.
                        If False, the topic representation will remain as the base c-TF-IDF representation.
+            changed_topics: When set, rerun representation models only on these topic IDs.
 
         Returns:
             c_tf_idf: The resulting matrix giving a value (importance score) for each word per topic
@@ -2646,6 +2919,9 @@ class BERTopic:
             action = "Fine-tuning" if fine_tune else "Extracting"
             method = "representation models" if fine_tune else "c-TF-IDF for topic reduction"
             logger.info(f"Representation - {action} topics using {method}.")
+
+        # Attach current topic assignments on a shallow view so the stored corpus stays unannotated
+        corpus = replace(corpus, topics=self._topics.predictions)
 
         # Calculate c-TF-IDF
         documents_per_topic = corpus.group_documents_by_topic()
@@ -2658,6 +2934,7 @@ class BERTopic:
             corpus=corpus,
             fine_tune=fine_tune,
             calculate_aspects=fine_tune,
+            changed_topics=changed_topics,
         )
         self._topics.set_data(representations={"Main": topic_representations})
         self._create_topic_vectors(corpus)
@@ -2668,19 +2945,27 @@ class BERTopic:
         if verbose:
             logger.info("Representation - Completed \u2713")
 
-    def _save_representative_docs(self, corpus: Corpus):
+    def _save_representative_docs(self, corpus: Corpus, changed_topics: set[int] | None = None):
         """Save the 3 most representative docs per topic.
 
         Arguments:
             corpus: Corpus object containing documents and their corresponding IDs
+            changed_topics: When set, recompute representative docs only for these topic IDs
+                            and any topic that does not have representative docs yet.
         Updates:
             self.representative_docs_: Populate each topic with 3 representative docs
         """
+        if changed_topics is not None:
+            missing = {topic.id for topic in self._topics if not topic.representative_documents}
+            changed_topics = changed_topics | missing
+            if not changed_topics:
+                return
         representative_docs, _, _, _ = self._extract_representative_docs(
             c_tf_idf=self._topics.c_tf_idf,
-            corpus=corpus,
+            corpus=replace(corpus, topics=self._topics.predictions),
             nr_samples=500,
             nr_repr_docs=3,
+            topic_ids=changed_topics,
         )
         self._topics.set_data(representative_documents=representative_docs)
 
@@ -2691,6 +2976,7 @@ class BERTopic:
         nr_samples: int = 500,
         nr_repr_docs: int = 5,
         diversity: float | None = None,
+        topic_ids: set[int] | None = None,
     ) -> Union[List[str], List[List[int]]]:
         """Approximate most representative documents per topic by sampling
         a subset of the documents in each topic and calculating which are
@@ -2704,6 +2990,7 @@ class BERTopic:
             nr_repr_docs: The number of representative documents to extract per topic
             diversity: The diversity between the most representative documents.
                        If None, no MMR is used. Otherwise, accepts values between 0 and 1.
+            topic_ids: When set, extract representative documents only for these topic IDs.
 
         Returns:
             repr_docs_mappings: A dictionary from topic to representative documents
@@ -2718,17 +3005,27 @@ class BERTopic:
         repr_docs_indices = []
         repr_docs_mappings = {}
         repr_docs_ids = []
-        topic_ids = corpus.topic_ids()
+        # Group row indices by topic once instead of scanning the corpus per topic
+        rows_by_topic = defaultdict(list)
+        if corpus.topics is not None:
+            for row_index, topic_id in enumerate(corpus.topics):
+                rows_by_topic[int(topic_id)].append(row_index)
 
-        for index, topic_id in enumerate(topic_ids):
-            # Slice data from the rows with text, since a topic's media is only ever described
+        for index, topic_id in enumerate(sorted(rows_by_topic)):
+            if topic_ids is not None and topic_id not in topic_ids:
+                continue
+
+            # Sample deterministically from rows with text, since media is only described
             # for a sample; a topic with no text at all falls back to every row
-            selection = corpus.get_topic(topic_id, nr_samples=nr_samples, with_text=True)
-            if len(selection.documents) == 0:
-                selection = corpus.get_topic(topic_id, nr_samples=nr_samples)
+            row_indices = rows_by_topic[topic_id]
+            row_indices = [row for row in row_indices if corpus.documents[row]] or row_indices
+            if nr_samples is not None and len(row_indices) > nr_samples:
+                sampled = np.random.default_rng(42).choice(len(row_indices), size=nr_samples, replace=False)
+                row_indices = [row_indices[sample_index] for sample_index in sampled]
+            selected_docs = [corpus.documents[row] for row in row_indices]
 
             # Repeated documents, such as cross-posts, are candidates only once
-            documents = list(dict.fromkeys(selection.documents))
+            documents = list(dict.fromkeys(selected_docs))
 
             # Calculate similarity
             nr_docs = nr_repr_docs if len(documents) > nr_repr_docs else len(documents)
@@ -2752,20 +3049,13 @@ class BERTopic:
                 docs = [documents[index] for index in indices]
 
             doc_ids = [
-                selection.original_indices[index]
-                for index, doc in enumerate(selection.documents)
-                if doc in docs
+                corpus.original_indices[row] for row, doc in zip(row_indices, selected_docs) if doc in docs
             ]
             repr_docs_ids.append(doc_ids)
+            start = len(repr_docs)
             repr_docs.extend(docs)
-            repr_docs_indices.append(
-                [repr_docs_indices[-1][-1] + i + 1 if index != 0 else i for i in range(nr_docs)]
-            )
-
-        # Create mapping from topic to representative documents
-        repr_docs_mappings = {
-            topic_id: repr_docs[i[0] : i[-1] + 1] for topic_id, i in zip(topic_ids, repr_docs_indices)
-        }
+            repr_docs_indices.append(list(range(start, len(repr_docs))))
+            repr_docs_mappings[topic_id] = docs
 
         return repr_docs_mappings, repr_docs, repr_docs_indices, repr_docs_ids
 
@@ -2802,6 +3092,20 @@ class BERTopic:
         if partial_fit:
             X = self.vectorizer_model.partial_fit(documents).update_bow(documents)
         elif fit:
+            nr_topics = len(documents)
+            min_df = getattr(self.vectorizer_model, "min_df", 1)
+            max_df = getattr(self.vectorizer_model, "max_df", 1.0)
+            min_count = min_df * nr_topics if isinstance(min_df, (float, np.floating)) else min_df
+            max_count = max_df * nr_topics if isinstance(max_df, (float, np.floating)) else max_df
+            real = (int, float, np.integer, np.floating)
+            if (isinstance(min_count, real) and not isinstance(min_df, bool) and min_count > 1) or (
+                isinstance(max_count, real) and not isinstance(max_df, bool) and max_count < nr_topics
+            ):
+                logger.warning(
+                    f"`vectorizer_model` is fitted on {nr_topics} joined topic documents, not individual "
+                    f"documents, so `min_df={min_df}` and `max_df={max_df}` count topics and can drop "
+                    "topic-specific words. Use `max_features` to limit vocabulary size instead."
+                )
             X = self.vectorizer_model.fit_transform(documents)
         else:
             X = self.vectorizer_model.transform(documents)
@@ -2851,6 +3155,7 @@ class BERTopic:
         fine_tune: bool = True,
         calculate_aspects: bool = True,
         aspect_to_return: str | None = None,
+        changed_topics: set[int] | None = None,
     ) -> dict[int, TopicRepresentation]:
         """Based on tf_idf scores per topic, extract the top n words per topic.
 
@@ -2868,6 +3173,7 @@ class BERTopic:
             calculate_aspects: Whether to calculate additional topic aspects
             aspect_to_return: If `calculate_aspects` is set to True and this parameter is specified,
                               only calculate this aspect rather than all aspects.
+            changed_topics: When set, rerun representation models only on these topic IDs.
 
         Returns:
             topics: The top words per topic
@@ -2884,6 +3190,7 @@ class BERTopic:
         scores = np.take_along_axis(scores, sorted_indices, axis=1)
 
         # Get top 30 words per topic based on c-TF-IDF score, the candidates every representation starts from
+        topic_ids = corpus.topic_ids()
         candidates = {
             topic_id: Keywords(
                 [
@@ -2891,20 +3198,35 @@ class BERTopic:
                     for word_index, score in zip(indices[index][::-1], scores[index][::-1])
                 ]
             )
-            for index, topic_id in enumerate(corpus.topic_ids())
+            for index, topic_id in enumerate(topic_ids)
         }
+
+        # On selective edits, slice corpus, candidates, and c-TF-IDF once to the changed topics
+        rep_corpus, rep_candidates, rep_c_tf_idf = corpus, candidates, c_tf_idf
+        if changed_topics is not None and fine_tune and self.representation_model:
+            row_indices = [index for index, topic_id in enumerate(topic_ids) if topic_id in changed_topics]
+            doc_indices = [
+                index for index, topic_id in enumerate(corpus.topics) if topic_id in changed_topics
+            ]
+            rep_corpus = corpus.get_corpus_by_indices(doc_indices)
+            rep_candidates = {topic_ids[index]: candidates[topic_ids[index]] for index in row_indices}
+            rep_c_tf_idf = c_tf_idf[row_indices]
 
         # Main topic representation fine-tuning
         if fine_tune and (
             (isinstance(self.representation_model, dict) and "Main" in self.representation_model)
             or isinstance(self.representation_model, (BaseRepresentation, list))
         ):
-            topic_representations = self._apply_representation_models(
-                representation_models=self.representation_model,
-                corpus=corpus,
-                topic_representations=candidates.copy(),
-                c_tf_idf=c_tf_idf,
-                name="Main",
+            topic_representations = (
+                self._apply_representation_models(
+                    representation_models=self.representation_model,
+                    corpus=rep_corpus,
+                    topic_representations=rep_candidates.copy(),
+                    c_tf_idf=rep_c_tf_idf,
+                    name="Main",
+                )
+                if rep_candidates
+                else {}
             )
         else:
             # Without a representation model the top c-TF-IDF words are the representation,
@@ -2915,7 +3237,7 @@ class BERTopic:
             }
 
         # Extract topic representations other than the Main one (called aspects), each from the candidates
-        if calculate_aspects and isinstance(self.representation_model, dict):
+        if calculate_aspects and isinstance(self.representation_model, dict) and rep_candidates:
             if aspect_to_return is not None:
                 if aspect_to_return not in self.representation_model:
                     raise ValueError(
@@ -2924,9 +3246,9 @@ class BERTopic:
                     )
                 return self._apply_representation_models(
                     representation_models=self.representation_model[aspect_to_return],
-                    corpus=corpus,
-                    topic_representations=candidates.copy(),
-                    c_tf_idf=c_tf_idf,
+                    corpus=rep_corpus,
+                    topic_representations=rep_candidates.copy(),
+                    c_tf_idf=rep_c_tf_idf,
                     name=aspect_to_return,
                 )
             else:
@@ -2934,9 +3256,9 @@ class BERTopic:
                     if name != "Main":
                         aspect = self._apply_representation_models(
                             representation_models=aspect_model,
-                            corpus=corpus,
-                            topic_representations=candidates.copy(),
-                            c_tf_idf=c_tf_idf,
+                            corpus=rep_corpus,
+                            topic_representations=rep_candidates.copy(),
+                            c_tf_idf=rep_c_tf_idf,
                             name=name,
                         )
                         self._topics.set_data(representations={name: aspect})
@@ -2991,50 +3313,77 @@ class BERTopic:
 
         return topic_representations
 
-    def _reduce_topics(self, corpus: Corpus, use_ctfidf: bool = False) -> Corpus:
+    def _merge_and_sort(self, mapping: dict[int, int], renumber: bool = True) -> set[int]:
+        """Merge topics according to `mapping`, optionally sort by frequency, and return changed IDs.
+
+        Arguments:
+            mapping: Mapping from each current topic ID to its target topic ID.
+            renumber: Whether to renumber topics by frequency after merging.
+
+        Returns:
+            The final topic IDs created or modified by merging.
+        """
+        counts = Counter(mapping.values())
+        merged_targets = {
+            new_id
+            for old_id, new_id in mapping.items()
+            if counts[new_id] > 1 or (old_id == -1) != (new_id == -1)
+        }
+        self._topics.merge(mapping)
+        changed = [self._topics[topic_id] for topic_id in merged_targets]
+        if renumber:
+            self._topics.sort_by_frequency()
+        return {topic.id for topic in changed}
+
+    def _reduce_topics(self, corpus: Corpus, use_ctfidf: bool = False, update_all: bool = False) -> set[int]:
         """Reduce topics to self.nr_topics.
 
         Arguments:
-            corpus: Corpus and their corresponding IDs and Topics
+            corpus: Corpus holding the input documents and embeddings
             use_ctfidf: Whether to calculate distances between topics based on c-TF-IDF embeddings. If False, semantic
                         embeddings are used.
+            update_all: If True, rerun representation models on every topic (used during initial fit).
 
         Returns:
-            documents: Updated dataframe with documents and the reduced number of Topics
+            The topic IDs created or modified by merging.
         """
-        if self.nr_topics:
-            logger.info("Topic reduction - Reducing number of topics")
-            initial_nr_topics = len(self._topics)
+        if not self.nr_topics:
+            return set()
 
-            if isinstance(self.nr_topics, int):
-                if self.nr_topics < initial_nr_topics:
-                    corpus = self._reduce_to_n_topics(corpus, use_ctfidf)
-                else:
-                    logger.info(
-                        f"Topic reduction - Number of topics ({self.nr_topics}) is equal or higher than the clustered topics({len(self._topics)})."
-                    )
-                    self._extract_representations(corpus, verbose=self.verbose)
-                    return corpus
-            elif isinstance(self.nr_topics, str):
-                corpus = self._auto_reduce_topics(corpus, use_ctfidf)
+        logger.info("Topic reduction - Reducing number of topics")
+        initial_nr_topics = len(self._topics)
+
+        if isinstance(self.nr_topics, int):
+            if self.nr_topics < initial_nr_topics:
+                changed_topics = self._reduce_to_n_topics(use_ctfidf)
             else:
-                raise ValueError("nr_topics needs to be an int or 'auto'! ")
+                logger.info(
+                    f"Topic reduction - Number of topics ({self.nr_topics}) is equal or higher than the clustered topics({len(self._topics)})."
+                )
+                changed_topics = set()
+        elif isinstance(self.nr_topics, str):
+            changed_topics = self._auto_reduce_topics(use_ctfidf)
+        else:
+            raise ValueError("nr_topics needs to be an int or 'auto'! ")
 
+        self._extract_representations(
+            corpus=corpus, verbose=self.verbose, changed_topics=None if update_all else changed_topics
+        )
+        if len(self._topics) < initial_nr_topics:
             logger.info(
                 f"Topic reduction - Reduced number of topics from {initial_nr_topics} to {len(self._topics)}"
             )
-        return corpus
+        return changed_topics
 
-    def _reduce_to_n_topics(self, corpus: Corpus, use_ctfidf: bool = False) -> Corpus:
-        """Reduce topics to self.nr_topics.
+    def _reduce_to_n_topics(self, use_ctfidf: bool = False) -> set[int]:
+        """Merge topics down to `self.nr_topics` and return the final IDs of merged topics.
 
         Arguments:
-            corpus: Corpus and their corresponding IDs and Topics
-            use_ctfidf: Whether to calculate distances between topics based on c-TF-IDF embeddings. If False, semantic
-                        embedding are used.
+            use_ctfidf: Whether to calculate distances between topics based on c-TF-IDF
+                        embeddings. If False, semantic embeddings are used.
 
         Returns:
-            corpus: Updated Corpus and the reduced number of Topics
+            The final topic IDs created or modified by merging.
         """
         # The outlier and zero-shot topics are never merged, since the user named the zero-shot ones
         nr_kept = self._outliers + sum(topic.topic_type == TopicType.ZERO_SHOT for topic in self._topics)
@@ -3067,27 +3416,17 @@ class BERTopic:
         mappings = {topic_id: topic_id for topic_id in topic_ids[:nr_kept]}
         for topic_id, label in zip(topic_ids[nr_kept:], cluster.labels_):
             mappings[topic_id] = nr_kept + int(label)
-        self._topics.merge(mappings)
+        return self._merge_and_sort(mappings)
 
-        # Update frequency, then take the rows back from the single store that owns them
-        self._topics.sort_by_frequency()
-        corpus.topics, corpus.probabilities = self._topics.predictions, self._topics.probabilities
-
-        # Recalculate topic representations
-        self._extract_representations(corpus=corpus, verbose=self.verbose)
-
-        return corpus
-
-    def _auto_reduce_topics(self, corpus: Corpus, use_ctfidf: bool = False) -> Corpus:
-        """Reduce the number of topics automatically using HDBSCAN.
+    def _auto_reduce_topics(self, use_ctfidf: bool = False) -> set[int]:
+        """Merge similar topics automatically using HDBSCAN and return the final IDs of merged topics.
 
         Arguments:
-            corpus: Corpus and their corresponding IDs and Topics
-            use_ctfidf: Whether to calculate distances between topics based on c-TF-IDF embeddings. If False, the
-                        embeddings from the embedding model are used.
+            use_ctfidf: Whether to calculate distances between topics based on c-TF-IDF
+                        embeddings. If False, semantic embeddings are used.
 
         Returns:
-            corpus: Updated Corpus and the reduced number of Topics
+            The final topic IDs created or modified by merging.
         """
         # The outlier and zero-shot topics are never merged, since the user named the zero-shot ones,
         # and sorting puts them first, even after merge_models
@@ -3135,16 +3474,7 @@ class BERTopic:
 
         # Map every topic, not just those holding documents, so no topic is left behind
         mappings = {topic_id: mapped_topics.get(topic_id, topic_id) for topic_id in self._topics.topic_ids()}
-        self._topics.merge(mappings)
-
-        # Update frequency, then take the rows back from the single store that owns them
-        self._topics.sort_by_frequency()
-        corpus.topics, corpus.probabilities = self._topics.predictions, self._topics.probabilities
-
-        # Recalculate topic representations
-        self._extract_representations(corpus=corpus, verbose=self.verbose)
-
-        return corpus
+        return self._merge_and_sort(mappings)
 
     def _preprocess_text(self, documents: np.ndarray) -> List[str]:
         r"""Basic preprocessing of text.

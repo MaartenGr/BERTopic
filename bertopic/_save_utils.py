@@ -3,6 +3,7 @@ import json
 import numpy as np
 
 from collections import defaultdict
+from importlib.util import find_spec
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -26,14 +27,6 @@ except ImportError:
 # Typing
 from typing import Callable, Union
 
-# Pytorch check
-try:
-    import torch
-
-    _has_torch = True
-except ImportError:
-    _has_torch = False
-
 # Image check
 try:
     from PIL import Image
@@ -46,6 +39,9 @@ from sklearn.feature_extraction.text import CountVectorizer
 
 from bertopic._corpus import Modality
 from bertopic._topics import Topics
+
+# Pytorch check
+_has_torch = find_spec("torch") is not None
 
 
 TOPICS_NAME = "topics.json"
@@ -131,7 +127,7 @@ def migrate_topics_pre_0_17_4(topics_dict: dict) -> Topics:
 
     New format uses Topics.to_dict() structure.
     """
-    from bertopic._topics import Topics, Topic, Keywords, TopicType, TopicAction
+    from bertopic._topics import Topics, Topic, Keywords, TopicType
 
     # Get unique topic IDs from representations (more reliable than predictions)
     topic_ids = sorted([int(k) for k in topics_dict.get("topic_representations", {}).keys()])
@@ -139,7 +135,6 @@ def migrate_topics_pre_0_17_4(topics_dict: dict) -> Topics:
     # Build Topics object
     topics = Topics()
     topics.predictions = list(topics_dict.get("topics", []))
-    topics.actions = [TopicAction.INITIALIZED]
 
     # Reconstruct mapping from topic_mapper (2D array of mappings history)
     topic_mapper = topics_dict.get("topic_mapper")
@@ -290,6 +285,8 @@ def load_local_files(path):
     else:
         torch_path = path / HF_WEIGHTS_NAME
         if torch_path.is_file():
+            import torch
+
             tensors = torch.load(torch_path, map_location="cpu", weights_only=True)
             tensors = {k: v.numpy() for k, v in tensors.items()}
 
@@ -302,6 +299,8 @@ def load_local_files(path):
         else:
             torch_path = path / CTFIDF_WEIGHTS_NAME
             if torch_path.is_file():
+                import torch
+
                 ctfidf_tensors = torch.load(torch_path, map_location="cpu", weights_only=True)
                 ctfidf_tensors = {k: v.numpy() for k, v in ctfidf_tensors.items()}
         ctfidf_config = load_cfg_from_json(path / CTFIDF_CFG_NAME)
@@ -329,6 +328,8 @@ def load_files_from_hf(path):
         tensors = load_safetensors(tensors)
     except:  # noqa: E722
         tensors = hf_hub_download(path, HF_WEIGHTS_NAME, revision=None)
+        import torch
+
         tensors = torch.load(tensors, map_location="cpu", weights_only=True)
 
     # c-TF-IDF
@@ -339,6 +340,8 @@ def load_files_from_hf(path):
             ctfidf_tensors = load_safetensors(ctfidf_tensors)
         except:  # noqa: E722
             ctfidf_tensors = hf_hub_download(path, CTFIDF_WEIGHTS_NAME, revision=None)
+            import torch
+
             ctfidf_tensors = torch.load(ctfidf_tensors, map_location="cpu", weights_only=True)
     except:  # noqa: E722
         ctfidf_config, ctfidf_tensors = None, None
@@ -436,6 +439,8 @@ def save_hf(model, save_directory, serialization: str):
         save_safetensors(save_directory / HF_SAFE_WEIGHTS_NAME, tensors)
     if serialization == "pytorch":
         assert _has_torch, "`pip install pytorch` to save as bin"
+        import torch
+
         tensors = {"topic_embeddings": torch.from_numpy(tensors)}
         torch.save(tensors, save_directory / HF_WEIGHTS_NAME)
 
@@ -459,6 +464,8 @@ def save_ctfidf(model, save_directory: str, serialization: str):
         save_safetensors(save_directory / CTFIDF_SAFE_WEIGHTS_NAME, tensors)
     if serialization == "pytorch":
         assert _has_torch, "`pip install pytorch` to save as .bin"
+        import torch
+
         tensors = {
             "indptr": torch.from_numpy(indptr),
             "indices": torch.from_numpy(indices),
@@ -491,7 +498,7 @@ def save_ctfidf_config(model, path):
     }
 
     with path.open("w") as f:
-        json.dump(config, f, indent=2)
+        json.dump(config, f, indent=2, cls=NumpyEncoder)
 
 
 def save_config(model, path: str, embedding_model):

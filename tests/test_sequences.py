@@ -104,6 +104,56 @@ def merge_with_a_copy(topic_model, documents, embeddings):
     return BERTopic.merge_models([topic_model, copy.deepcopy(topic_model)])
 
 
+def split_a_topic(topic_model, documents, embeddings):
+    largest = max(
+        (topic_id for topic_id in topic_model.topic_sizes_ if topic_id != -1),
+        key=topic_model.topic_sizes_.get,
+    )
+    new_ids = topic_model.split_topics(documents, topics_to_split=largest, nr_topics=2, embeddings=embeddings)
+    assert len(new_ids) == 2
+    return topic_model
+
+
+def undo_last_step(topic_model, documents, embeddings):
+    topic_model.undo()
+    return topic_model
+
+
+def delete_without_renumbering(topic_model, documents, embeddings):
+    topic_model.delete_topics([1], renumber=False)
+    assert 1 not in topic_model.topic_sizes_
+    assert {0, 2, 3, 4} <= set(topic_model.topic_sizes_)
+    return topic_model
+
+
+def merge_without_renumbering(topic_model, documents, embeddings):
+    topic_model.merge_topics(documents, [2, 3], renumber=False)
+    assert 3 not in topic_model.topic_sizes_
+    assert {0, 2, 4} <= set(topic_model.topic_sizes_)
+    return topic_model
+
+
+def split_without_renumbering(topic_model, documents, embeddings):
+    new_ids = topic_model.split_topics(
+        documents, topics_to_split=0, nr_topics=2, embeddings=embeddings, renumber=False
+    )
+    assert len(new_ids) == 2
+    assert 0 not in topic_model.topic_sizes_
+    assert {2, 4, *new_ids} <= set(topic_model.topic_sizes_)
+    return topic_model
+
+
+def label_then_sort_topics(topic_model, documents, embeddings):
+    labels = {topic_id: f"label-{topic_id}" for topic_id in topic_model._topics.topic_ids()}
+    topic_model.set_topic_labels(labels)
+    mapping = topic_model.sort_topics()
+    non_outliers = topic_model._topics.topic_ids(outliers=False)
+    assert non_outliers == list(range(len(non_outliers)))
+    for old_id, new_id in mapping.items():
+        assert topic_model._topics[new_id].custom_label == labels[old_id]
+    return topic_model
+
+
 @pytest.mark.parametrize(
     ("model", "steps"),
     [
@@ -156,6 +206,32 @@ def merge_with_a_copy(topic_model, documents, embeddings):
             "zeroshot_topic_model",
             [reduce_to_ten_topics, delete_a_topic],
             id="zero-shot, reduce, then delete",
+        ),
+        pytest.param(
+            "base_topic_model",
+            [split_a_topic, merge_two_topics],
+            id="split, then merge",
+        ),
+        pytest.param(
+            "kmeans_pca_topic_model",
+            [delete_a_topic, split_a_topic],
+            id="delete, then split without outliers",
+        ),
+        pytest.param(
+            "base_topic_model",
+            [merge_two_topics, split_a_topic, undo_last_step, undo_last_step],
+            id="merge, split, then undo twice",
+        ),
+        pytest.param(
+            "base_topic_model",
+            [
+                delete_without_renumbering,
+                merge_without_renumbering,
+                split_without_renumbering,
+                label_then_sort_topics,
+                undo_last_step,
+            ],
+            id="edit without renumbering, label, sort, then undo",
         ),
     ],
 )

@@ -240,20 +240,6 @@ def representation_from_dict(d: dict) -> TopicRepresentation:
     return cls.from_dict(d)
 
 
-class TopicAction(str, Enum):
-    """Enumeration of possible lifecycle actions for topics.
-    Inheriting from str allows for easy printing and JSON serialization.
-    """
-
-    INITIALIZED = "initialized"
-    MERGED = "merged"
-    OUTLIERS_REDUCED = "outliers_reduced"
-    HIERARCHICAL = "hierarchical_calculation"
-    UPDATED = "updated"
-    DELETED = "deleted"
-    REDUCED = "reduced"
-
-
 class TopicType(str, Enum):
     """Enumeration of topic types."""
 
@@ -535,8 +521,8 @@ class Topics:
     predictions: list[int] = field(default_factory=list)
     probabilities: np.ndarray | None = None
 
-    # History of actions applied to this collection
-    actions: list[TopicAction] = field(default_factory=list)
+    # Recorded trajectory of operations that produced these topics
+    history: list[dict[str, Any]] = field(default_factory=list)
 
     def frequencies(self) -> dict[int, int]:
         """Get the number of documents for each topic."""
@@ -581,6 +567,14 @@ class Topics:
             raise KeyError(f"Topic ID {topic_id} not found.")
         return self.topics[topic_id]
 
+    def __contains__(self, topic_id: object) -> bool:
+        """Check whether a topic ID exists."""
+        return (
+            isinstance(topic_id, (int, np.integer))
+            and not isinstance(topic_id, bool)
+            and int(topic_id) in self.topics
+        )
+
     def __iter__(self):
         """Iterate over all topics."""
         sorted_ids = sorted(self.topics.keys())
@@ -595,10 +589,6 @@ class Topics:
         """Pretty print all topics."""
         lines = [f"Topics (total: {len(self.topics)})"]
         lines.append("=" * 50)
-
-        # # Show pipeline history
-        # if self.actions:
-        #     lines.append(f"Pipeline: {' -> '.join([h.value for h in self.actions])}")
 
         # Print each topic
         for topic_id, topic in sorted(self.topics.items()):
@@ -655,7 +645,6 @@ class Topics:
             if zeroshot_labels and topic.id in range(len(zeroshot_labels)):
                 topic.topic_type, topic.zeroshot_label = TopicType.ZERO_SHOT, zeroshot_labels[topic.id]
 
-        self.add_action(TopicAction.INITIALIZED)
         return self
 
     def assign(self, predictions: list[int] | np.ndarray, probabilities: np.ndarray | None = None) -> None:
@@ -680,13 +669,17 @@ class Topics:
 
         self.predictions, self.probabilities = predictions, probabilities
 
-    def add_action(self, action: TopicAction):
-        """Register a completed action in the history log."""
-        self.actions.append(action)
-
-    def has_action(self, action: TopicAction) -> bool:
-        """Check if a specific action has ever been applied."""
-        return action in self.actions
+    def record(self, action: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Append a JSON-safe operation step with the resulting topic and outlier counts."""
+        outlier = self.topics.get(-1)
+        entry = {
+            "action": action,
+            "params": params or {},
+            "nr_topics": len(self.topics) - (outlier is not None),
+            "nr_outliers": outlier.nr_documents if outlier else 0,
+        }
+        self.history.append(entry)
+        return entry
 
     @property
     def outlier_exists(self) -> bool:
@@ -755,7 +748,7 @@ class Topics:
         """Get a subset of topics by their IDs as a new Topics collection."""
         return Topics(
             topics={tid: self.topics[tid] for tid in topic_ids if tid in self.topics},
-            actions=self.actions.copy(),
+            history=deepcopy(self.history),
         )
 
     def _apply_to_rows(self, old_to_new: dict[int, int], column_order: list[int]) -> None:
@@ -855,7 +848,6 @@ class Topics:
             old_to_new: Every current topic ID, mapped to its new ID.
         """
         self.remap(old_to_new)
-        self.add_action(TopicAction.MERGED)
 
     def delete(self, topics: list[int] | int) -> None:
         """Delete topics by moving their documents to the outlier topic (-1), which is created if needed.
@@ -865,7 +857,6 @@ class Topics:
         """
         topics = {topics} if isinstance(topics, int) else set(topics)
         self.remap({topic_id: -1 if topic_id in topics else topic_id for topic_id in self.topics})
-        self.add_action(TopicAction.DELETED)
 
     def map_predictions(self, predictions: list[int] | np.ndarray) -> list[int]:
         """Translate a cluster model's labels into current topic IDs, for new rows."""
@@ -935,7 +926,7 @@ class Topics:
             "topics": {str(tid): topic.to_dict(full=full) for tid, topic in self.topics.items()},
             "mapping": self.mapping.to_dict(),
             "predictions": list(self.predictions),
-            "actions": [a.value for a in self.actions],
+            "history": deepcopy(self.history),
         }
 
         if full and self.probabilities is not None:
@@ -950,7 +941,7 @@ class Topics:
         topics.topics = {int(tid): Topic.from_dict(td) for tid, td in data.get("topics", {}).items()}
         topics.mapping = TopicMapping.from_dict(data.get("mapping", {}))
         topics.predictions = list(data.get("predictions", []))
-        topics.actions = [TopicAction(a) for a in data.get("actions", [])]
+        topics.history = deepcopy(data.get("history", []))
 
         if "probabilities" in data:
             topics.probabilities = np.array(data["probabilities"])
@@ -1026,8 +1017,6 @@ class Topics:
 
         # These rows are now the reference point, so the cluster mapping starts over
         self.mapping.reset()
-
-        self.add_action(TopicAction.MERGED)
         return self
 
 
