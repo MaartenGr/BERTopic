@@ -108,7 +108,7 @@ def topics_over_time(
     global_c_tf_idf = normalize(topic_model.c_tf_idf_, axis=1, norm="l1", copy=False)
     global_rows = {topic_id: index for index, topic_id in enumerate(topic_model._topics.topic_ids())}
     corpus.timestamps = bin_timestamps(corpus, nr_bins=nr_bins) if nr_bins else corpus.timestamps
-    corpus.sort_by_timestamps()
+    corpus = corpus.sort_by_timestamps()
 
     if len(set(corpus.timestamps)) > 100:
         logger.warning(

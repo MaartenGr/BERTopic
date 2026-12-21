@@ -1,9 +1,10 @@
+from collections import defaultdict
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from enum import Enum
 import logging
 import numpy as np
 from scipy.sparse import csr_matrix
-from collections import defaultdict
 
 
 class Modality(str, Enum):
@@ -33,24 +34,20 @@ class Corpus:
     documents: list[str] | np.ndarray = field(default_factory=list)
     media: list = field(default_factory=list)
     modality: list[Modality] | Modality | None = None
-    topics: np.ndarray | None = None
-    probabilities: np.ndarray | None = None
+    topics: list[int] | np.ndarray | None = None
     embeddings: np.ndarray | None = None
     timestamps: list[str] | list[int] | np.ndarray | None = None
     classes: list[str] | list[int] | np.ndarray | None = None
 
     # Generated data
     umap_embeddings: np.ndarray = field(default_factory=lambda: np.array([]))
-    y: np.ndarray = None
+    y: list[int] | np.ndarray | None = None
 
     # For tracking ID mappings (e.g., during zero-shot)
-    original_indices: np.ndarray = None
+    original_indices: np.ndarray | None = None
 
     # Which document each row belongs to.
-    document_ids: np.ndarray = None
-
-    # Zero-shot topic labels
-    _zeroshot_labels: list[str] = field(default_factory=list)
+    document_ids: np.ndarray | None = None
 
     def __post_init__(self):
         # For inference where a single document is passed as a string
@@ -77,13 +74,23 @@ class Corpus:
 
         if self.original_indices is None:
             self.original_indices = np.arange(nr_rows)
+        else:
+            self.original_indices = np.asarray(self.original_indices)
 
         # A row is currently a document.
         if self.document_ids is None:
             self.document_ids = np.asarray(self.original_indices)
+        else:
+            self.document_ids = np.asarray(self.document_ids)
 
-        if isinstance(self.classes, list):
-            self.classes = np.array(self.classes)
+        if self.topics is not None:
+            self.topics = np.asarray(self.topics)
+
+        if self.classes is not None:
+            self.classes = np.asarray(self.classes)
+
+        if self.y is not None:
+            self.y = np.asarray(self.y)
 
         # Numbers stay numbers, as in 0.17, and anything else is a date
         if self.timestamps is not None:
@@ -95,6 +102,7 @@ class Corpus:
         check_embeddings_shape(self.embeddings, self.documents)
         self._validate_length("media", self.media)
         self._validate_length("modality", self.modality)
+        self._validate_length("topics", self.topics)
 
         # Later assignments are guarded too, now that every channel is normalised
         self._initialized = True
@@ -162,234 +170,87 @@ class Corpus:
 
         return cls(documents=surrogates, media=media_rows, modality=modalities, **fields)
 
-    @property
-    def images(self) -> list:
-        """The image rows of `media`."""
-        return [item for item, modality in zip(self.media, self.modality) if modality == Modality.IMAGE]
-
-    @property
-    def has_outliers(self) -> bool:
-        """Check whether outlier topic (-1) is present."""
-        return -1 in self.topics
-
-    @property
-    def has_zeroshot_labels(self) -> bool:
-        """Check whether zero-shot topic labels are provided."""
-        return bool(self._zeroshot_labels)
-
-    @property
-    def _outliers(self) -> np.ndarray:
-        """Returns a boolean array indicating outlier documents."""
-        return 1 if self.has_outliers else 0
-
     def topic_ids(self, outliers: bool = True) -> list[int]:
-        """Returns the unique topics in the data."""
+        """Return the sorted unique topic IDs in this corpus."""
         if self.topics is None:
             return []
-        elif not outliers and self.has_outliers:
-            topics = [int(topic) for topic in set(self.topics) if topic != -1]
-            return sorted(topics)
-        else:
-            topics = [int(topic) for topic in set(self.topics)] if self.topics is not None else []
-            return sorted(topics)
+        return sorted({int(topic) for topic in self.topics if outliers or topic != -1})
 
     def group_documents_by_topic(self) -> dict[int, str]:
-        """Groups documents by their assigned topic."""
-        # Group documents by topic
+        """Group documents by their assigned topic."""
         grouped = defaultdict(list)
         for doc, topic in zip(self.documents, self.topics):
-            grouped[topic].append(doc)
+            grouped[int(topic)].append(doc)
 
         # Aggregate documents per topic into a single string
         aggregated = {topic: " ".join(docs) for topic, docs in grouped.items()}
-        aggregated_sorted = dict(sorted(aggregated.items()))
-        return aggregated_sorted
+        return dict(sorted(aggregated.items()))
 
     def average_embeddings_by_topic(self) -> dict[int, np.ndarray]:
-        """Averages embeddings by their assigned topic."""
+        """Average embeddings by their assigned topic."""
         if self.embeddings is None:
             raise ValueError("Embeddings are not available to average by topic.")
 
-        # Group rows by topic
         grouped = defaultdict(list)
         for index, topic in enumerate(self.topics):
-            grouped[topic].append(index)
+            grouped[int(topic)].append(index)
 
         # Average embeddings per topic, which also works for sparse embeddings
         averaged = {topic: self.embeddings[indices].mean(axis=0) for topic, indices in grouped.items()}
-        averaged_sorted = dict(sorted(averaged.items()))
-        return averaged_sorted
+        return dict(sorted(averaged.items()))
 
-    def sort_topics_by_frequency(self) -> "Corpus":
-        """Maps the label of each topic to its frequency rank with
-        the outlier topic (-1) always being the -1 topic.
-        """
-        unique, counts = np.unique(self.topics, return_counts=True)
-        topic_freq = dict(zip(unique, counts))
-
-        # Sort topics by frequency, excluding outlier topic (-1)
-        sorted_topics = sorted(
-            [t for t in topic_freq.keys() if t != -1],
-            key=lambda x: topic_freq[x],
-            reverse=True,
+    def _select(self, indices: Sequence[int]) -> "Corpus":
+        """Return a new Corpus containing the rows at `indices`, in the given order."""
+        index_list = [int(index) for index in indices]
+        index_array = np.asarray(index_list, dtype=int)
+        return Corpus(
+            documents=[self.documents[index] for index in index_list],
+            media=[self.media[index] for index in index_list],
+            modality=[self.modality[index] for index in index_list],
+            topics=np.asarray(self.topics)[index_array] if self.topics is not None else None,
+            embeddings=self.embeddings[index_array] if self.embeddings is not None else None,
+            timestamps=self.timestamps[index_array] if self.timestamps is not None else None,
+            classes=self.classes[index_array] if self.classes is not None else None,
+            umap_embeddings=(
+                self.umap_embeddings[index_array] if self.umap_embeddings.shape[0] > 0 else np.array([])
+            ),
+            y=np.asarray(self.y)[index_array] if self.y is not None else None,
+            original_indices=self.original_indices[index_array],
+            document_ids=self.document_ids[index_array],
         )
 
-        # Create mapping from old topic to new topic
-        topic_mapping = {old_topic: new_topic for new_topic, old_topic in enumerate(sorted_topics)}
-        topic_mapping[-1] = -1  # Keep outlier topic as -1
-
-        # Remap topics
-        self.topics = np.array([topic_mapping[t] for t in self.topics])
-
-        # Reorder zero-shot labels if they exist
-        # The zero-shot labels always start at index 0 and go up to the number of zero-shot topics - 1
-        # The resulting zero-labels should therefore be the same size as the original zero-shot labels
-        # Thus, we can create a new list of zero-shot labels based on the new topic mapping
-        if self._zeroshot_labels:
-            nr_zeroshot = len(self._zeroshot_labels)
-            new_zeroshot_labels = [""] * nr_zeroshot
-            for old_topic, new_topic in topic_mapping.items():
-                if 0 <= old_topic < nr_zeroshot:
-                    new_zeroshot_labels[new_topic] = self._zeroshot_labels[old_topic]
-            self._zeroshot_labels = new_zeroshot_labels
-
-        return self
-
     def sort_by_timestamps(self) -> "Corpus":
-        """Sorts the corpus by timestamps in ascending order."""
+        """Return a copy of the corpus sorted by timestamps in ascending order."""
         if self.timestamps is None:
             raise ValueError("Timestamps are not available to sort the corpus.")
 
-        sort_order = np.argsort(self.timestamps)
+        return self._select(np.argsort(self.timestamps))
 
-        self.documents = [self.documents[index] for index in sort_order]
-        self.topics = np.array(self.topics)[sort_order] if self.topics is not None else None
-        self.probabilities = self.probabilities[sort_order] if self.probabilities is not None else None
-        self.embeddings = self.embeddings[sort_order] if self.embeddings is not None else None
-        self.media = [self.media[index] for index in sort_order]
-        self.modality = [self.modality[index] for index in sort_order]
-        self.timestamps = self.timestamps[sort_order]
-        self.classes = np.array(self.classes)[sort_order] if self.classes is not None else None
-        self.umap_embeddings = (
-            self.umap_embeddings[sort_order] if self.umap_embeddings.size > 0 else self.umap_embeddings
-        )
-        self.y = np.array(self.y)[sort_order] if self.y is not None else None
-        self.original_indices = (
-            np.array(self.original_indices)[sort_order] if self.original_indices is not None else None
-        )
-        self.document_ids = np.array(self.document_ids)[sort_order]
-
-        return self
-
-    def get_documents_by_indices(self, indices: list[int]) -> list[str]:
-        """Returns documents corresponding to the provided indices."""
-        return [self.documents[index] for index in indices]
-
-    def get_corpus_by_indices(self, indices: list[int]) -> "Corpus":
-        """Returns a Corpus object corresponding to the provided indices."""
-        sorted_indices = sorted(indices)
-        selected_documents = [self.documents[index] for index in sorted_indices]
-        selected_topics = (
-            [self.topics[index] for index in sorted_indices] if self.topics is not None else None
-        )
-        selected_embeddings = self.embeddings[sorted_indices] if self.embeddings is not None else None
-        selected_original_indices = [self.original_indices[index] for index in sorted_indices]
-        return Corpus(
-            documents=selected_documents,
-            media=[self.media[index] for index in sorted_indices],
-            modality=[self.modality[index] for index in sorted_indices],
-            topics=selected_topics,
-            embeddings=selected_embeddings,
-            original_indices=selected_original_indices,
-            document_ids=[self.document_ids[index] for index in sorted_indices],
-            _zeroshot_labels=self._zeroshot_labels,
-        )
+    def get_corpus_by_indices(self, indices: Sequence[int]) -> "Corpus":
+        """Return a Corpus containing the rows at `indices`, in ascending index order."""
+        return self._select(sorted(indices))
 
     def get_topic(self, topic_id: int, nr_samples: int | None = None, with_text: bool = False) -> "Corpus":
-        """Return a Corpus object containing only documents of the specified topic.
+        """Return a Corpus containing only rows assigned to `topic_id`.
 
         Arguments:
             topic_id: The topic ID to filter by.
-            nr_samples: The number of documents to randomly sample for the topic.
+            nr_samples: The number of rows to randomly sample for the topic.
             with_text: Whether to keep only the rows that have text, before any sampling.
         """
-        # Filter documents by topic, and to the rows with text when asked
         filtered_indices = [index for index, topic in enumerate(self.topics) if topic == topic_id]
         if with_text:
             filtered_indices = [index for index in filtered_indices if self.documents[index]]
-        filtered_docs = [self.documents[index] for index in filtered_indices]
 
-        # Sample documents if nr_samples is specified, seeded so that representative
-        # documents — and any LLM representation built from them — repeat across runs
-        if nr_samples is not None and len(filtered_docs) > nr_samples:
+        # Sample rows when above the limit, seeded so that representative documents
+        # and any LLM representation built from them repeat across runs
+        if nr_samples is not None and len(filtered_indices) > nr_samples:
             sampled_indices = np.random.default_rng(42).choice(
-                len(filtered_docs), size=nr_samples, replace=False
+                len(filtered_indices), size=nr_samples, replace=False
             )
-            filtered_docs = [filtered_docs[i] for i in sampled_indices]
-            filtered_indices = [filtered_indices[i] for i in sampled_indices]
+            filtered_indices = [filtered_indices[index] for index in sampled_indices]
 
-        # Filter embeddings if they exist
-        if self.embeddings is not None:
-            filtered_embeddings = self.embeddings[filtered_indices]
-        else:
-            filtered_embeddings = None
-
-        return Corpus(
-            documents=filtered_docs,
-            media=[self.media[index] for index in filtered_indices],
-            modality=[self.modality[index] for index in filtered_indices],
-            topics=[topic_id] * len(filtered_docs),
-            embeddings=filtered_embeddings,
-            original_indices=filtered_indices,
-            document_ids=[self.document_ids[index] for index in filtered_indices],
-        )
-
-    def __add__(self, other: "Corpus") -> "Corpus":
-        """Combine two Documents objects by concatenating their attributes
-        based on the original indices.
-        """
-        # Combine indices from both datasets
-        combined_indices = self.original_indices + other.original_indices
-
-        # Get the sorting order to restore original order
-        sort_order = np.argsort(combined_indices)
-
-        # Combine and reorder both channels
-        combined_documents = self.documents + other.documents
-        sorted_documents = [combined_documents[index] for index in sort_order]
-        combined_media = self.media + other.media
-        combined_modality = self.modality + other.modality
-
-        # Combine and reorder topics
-        if other.has_zeroshot_labels:
-            # The "other" Data contains zero-shot topics which
-            # should be be after any outlier topics in "self"
-            # but before the regular topics.
-            nr_zeroshot = len(set(other.topics))
-            self.topics = np.array([topic + nr_zeroshot if topic != -1 else -1 for topic in self.topics])
-
-        # Combine topics (two flat numpy arrays) and sort them
-        combined_topics = np.concatenate([self.topics, other.topics])
-        sorted_topics = [combined_topics[i] for i in sort_order]
-
-        # Combine and reorder embeddings (numpy array)
-        combined_embeddings = np.vstack([self.embeddings, other.embeddings])
-        sorted_embeddings = combined_embeddings[sort_order]
-
-        # Combine and reorder original_indices
-        sorted_indices = [combined_indices[i] for i in sort_order]
-        combined_document_ids = list(self.document_ids) + list(other.document_ids)
-
-        return Corpus(
-            documents=sorted_documents,
-            media=[combined_media[index] for index in sort_order],
-            modality=[combined_modality[index] for index in sort_order],
-            topics=sorted_topics,
-            embeddings=sorted_embeddings,
-            original_indices=sorted_indices,
-            document_ids=[combined_document_ids[index] for index in sort_order],
-            _zeroshot_labels=other._zeroshot_labels if other.has_zeroshot_labels else None,
-        )
+        return self._select(filtered_indices)
 
     @property
     def nr_documents(self) -> int:
