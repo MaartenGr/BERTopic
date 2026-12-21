@@ -131,7 +131,7 @@ def migrate_topics_pre_0_17_4(topics_dict: dict) -> Topics:
 
     New format uses Topics.to_dict() structure.
     """
-    from bertopic._topics import Topics, Topic, Keywords, TopicType, TopicAction
+    from bertopic._topics import Topics, Topic, Keywords, TopicType
 
     # Get unique topic IDs from representations (more reliable than predictions)
     topic_ids = sorted([int(k) for k in topics_dict.get("topic_representations", {}).keys()])
@@ -139,7 +139,6 @@ def migrate_topics_pre_0_17_4(topics_dict: dict) -> Topics:
     # Build Topics object
     topics = Topics()
     topics.predictions = list(topics_dict.get("topics", []))
-    topics.actions = [TopicAction.INITIALIZED]
 
     # Reconstruct mapping from topic_mapper (2D array of mappings history)
     topic_mapper = topics_dict.get("topic_mapper")

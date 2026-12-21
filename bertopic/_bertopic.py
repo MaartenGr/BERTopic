@@ -22,6 +22,7 @@ from bertopic._config import get_output
 import scipy.sparse as sp
 
 
+from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
 from functools import wraps
@@ -56,7 +57,7 @@ except (ImportError, ModuleNotFoundError):
 
 from sklearn.preprocessing import normalize
 from sklearn import __version__ as sklearn_version
-from sklearn.cluster import AgglomerativeClustering
+from sklearn.cluster import AgglomerativeClustering, KMeans
 from sklearn.decomposition import PCA
 from sklearn.metrics.pairwise import cosine_similarity
 from sklearn.feature_extraction.text import CountVectorizer, TfidfTransformer
@@ -305,6 +306,11 @@ class BERTopic:
             logger.set_level("WARNING")
 
     @property
+    def history_(self) -> list[dict[str, Any]]:
+        """The recorded sequence of operations that produced the current topics."""
+        return deepcopy(self._topics.history)
+
+    @property
     def hierarchy_(self) -> IntoDataFrame | None:
         """The dataframe of the hierarchy that `hierarchical_topics` created last."""
         return self._hierarchy.to_dataframe() if self._hierarchy is not None else None
@@ -515,6 +521,9 @@ class BERTopic:
 
         # With zero-shot topics, probability will come from cosine similarity, and the HDBSCAN model will be removed
         zeroshot.update_probabilities(self, corpus, zeroshot_assignments)
+
+        self._topics.history = []
+        self._topics.record("fit", {"nr_documents": len(corpus), "nr_topics": self.nr_topics})
 
         return self._topics.predictions, self._topics.probabilities
 
@@ -821,6 +830,7 @@ class BERTopic:
 
         # A hierarchy made earlier describes topics that may no longer exist
         self._hierarchy = None
+        self._topics.record("partial_fit", {"nr_documents": len(batch)})
 
         return self
 
@@ -1069,6 +1079,21 @@ class BERTopic:
         check_documents_type(docs)
         check_is_fitted(self)
 
+        # Capture caller-supplied settings before defaults or derived vectorizers overwrite them
+        params = {
+            name: value
+            for name, value in (
+                ("top_n_words", top_n_words),
+                ("n_gram_range", n_gram_range),
+                ("vectorizer_model", vectorizer_model),
+                ("ctfidf_model", ctfidf_model),
+                ("representation_model", representation_model),
+            )
+            if value is not None
+        }
+        old_topics = self.topics_
+        has_custom_topics = topics is not None
+
         # Update models
         if top_n_words > 100:
             logger.warning(
@@ -1109,6 +1134,14 @@ class BERTopic:
 
         self._extract_representations(corpus, fine_tune=True)
         self._save_representative_docs(corpus)
+        if has_custom_topics:
+            current_topics = self._topics.predictions
+            params["moved_documents"] = (
+                sum(old != new for old, new in zip(old_topics, current_topics))
+                if len(old_topics) == len(current_topics)
+                else len(current_topics)
+            )
+        self._topics.record("update_topics", params)
 
     def get_topics(self, full: bool = False) -> dict[str, tuple[str, float]]:
         """Return topics with top n words and their c-TF-IDF score.
@@ -1439,9 +1472,8 @@ class BERTopic:
                           of labels as there are topics. This must be ordered
                           from the topic with the lowest ID to the highest ID,
                           including topic -1 if it exists.
-                          If a dictionary of `topic ID`: `topic_label`, it can have
-                          any number of topics as it will only map the topics found
-                          in the dictionary.
+                          If a dictionary of `topic ID`: `topic_label`, it can cover
+                          any subset of existing topics; only those topics are updated.
 
         Examples:
         First, we define our topic labels with `.generate_topic_labels` in which
@@ -1477,10 +1509,11 @@ class BERTopic:
         sorted_topics = list(self._topics)  # sorted by ID
 
         if isinstance(topic_labels, dict):
+            missing = [topic_id for topic_id in topic_labels if topic_id not in self._topics]
+            if missing:
+                raise ValueError(f"Unknown topic ID(s): {missing}")
             for topic_id, label in topic_labels.items():
-                selected_topic = self._topics.get(topic_id)
-                if selected_topic is not None:
-                    selected_topic.custom_label = label
+                self._topics[int(topic_id)].custom_label = label
 
         elif isinstance(topic_labels, list):
             if len(topic_labels) != len(sorted_topics):
@@ -1489,6 +1522,10 @@ class BERTopic:
                 )
             for selected_topic, label in zip(sorted_topics, topic_labels):
                 selected_topic.custom_label = label
+        else:
+            return
+
+        self._topics.record("set_topic_labels", {"topic_labels": topic_labels})
 
     def generate_topic_labels(
         self,
@@ -1565,8 +1602,11 @@ class BERTopic:
         audio: list | None = None,
         video: list | None = None,
         code: list[str] | None = None,
+        renumber: bool = True,
     ) -> None:
         """Merge multiple topics into a single topic.
+
+        Each merged topic's embedding is the size-weighted average of the merged topics' embeddings.
 
         Arguments:
             docs: The documents you used when calling either `fit` or `fit_transform`
@@ -1582,6 +1622,9 @@ class BERTopic:
             video: A list of paths to the video used when calling either
                    `fit` or `fit_transform`.
             code: The source code used when calling either `fit` or `fit_transform`.
+            renumber: Whether to renumber topics by frequency after merging. Set to
+                      `False` to keep untouched topic IDs in place; each merged group
+                      keeps its first listed ID.
 
         Examples:
         If you want to merge topics 1, 2, and 3:
@@ -1603,19 +1646,39 @@ class BERTopic:
         check_is_fitted(self)
         check_documents_type(docs)
 
-        # Build mapping: all topics map to themselves, except merged topics map to target
-        mapping = {topic: topic for topic in set(self.topics_)}
-        if isinstance(topics_to_merge[0], int):
-            for topic in sorted(topics_to_merge):
-                mapping[topic] = topics_to_merge[0]
-        elif isinstance(topics_to_merge[0], Iterable):
-            for topic_group in sorted(topics_to_merge):
-                for topic in topic_group:
-                    mapping[topic] = topic_group[0]
+        # Normalize and validate merge groups, mapping each topic to the first ID in its group
+        if not isinstance(topics_to_merge, Iterable) or isinstance(topics_to_merge, (str, bytes)):
+            raise ValueError(
+                "Make sure that `topics_to_merge` is either a list of topics or a list of list of topics."
+            )
+        items = list(topics_to_merge)
+        if not items:
+            raise ValueError("`topics_to_merge` cannot be empty.")
+        is_single_group = all(
+            isinstance(topic_id, (int, np.integer)) and not isinstance(topic_id, bool) for topic_id in items
+        )
+        if is_single_group:
+            groups = [items]
+        elif all(isinstance(group, Iterable) and not isinstance(group, (str, bytes)) for group in items):
+            groups = [list(group) for group in items]
         else:
             raise ValueError(
                 "Make sure that `topics_to_merge` is either a list of topics or a list of list of topics."
             )
+
+        mapping = {topic_id: topic_id for topic_id in self._topics.topics}
+        seen: set[int] = set()
+        for group in groups:
+            if len(group) < 2:
+                raise ValueError(f"Each merge group needs at least 2 topic IDs, got {group}.")
+            for topic_id in group:
+                if topic_id not in self._topics:
+                    raise ValueError(f"Topic {topic_id} does not exist.")
+                topic_id = int(topic_id)
+                if topic_id in seen:
+                    raise ValueError(f"Topic {topic_id} appears more than once in `topics_to_merge`.")
+                seen.add(topic_id)
+                mapping[topic_id] = int(group[0])
 
         # Build Corpus BEFORE merge with current topic embeddings so that after merge
         # the mean embedding produces a size-weighted average.
@@ -1630,22 +1693,168 @@ class BERTopic:
             embeddings=doc_embeddings,
         )
 
-        # Merge topics (updates topic IDs and cumulative mapping) and sort by frequency
+        # Merge topics (updates topic IDs and cumulative mapping) and optionally sort by frequency
         self._topics.merge(mapping)
-        self._topics.sort_by_frequency()
+        if renumber:
+            self._topics.sort_by_frequency()
 
         # Recalculate representations from merged documents
         self._extract_representations(corpus)
         self._save_representative_docs(corpus)
+        recorded_groups = groups[0] if is_single_group else groups
+        self._topics.record("merge_topics", {"topics_to_merge": recorded_groups, "renumber": renumber})
 
-    def delete_topics(self, topics_to_delete: list[int] | int) -> None:
+    def split_topics(
+        self,
+        docs: list[str],
+        topics_to_split: int | dict[int, int],
+        nr_topics: int = 2,
+        embeddings: np.ndarray | None = None,
+        *,
+        images: list | None = None,
+        audio: list | None = None,
+        video: list | None = None,
+        code: list[str] | None = None,
+        renumber: bool = True,
+    ) -> list[int] | dict[int, list[int]]:
+        """Split one or more topics into sub-topics in a single pass.
+
+        Clusters the L2-normalized document embeddings of each target topic with K-Means,
+        replaces each target topic with its new sub-topics, optionally renumbers topics by
+        frequency, and recomputes c-TF-IDF, topic representations, and representative
+        documents once. Replaces `hdbscan_model` with `BaseCluster()` so `transform` assigns
+        new documents by cosine similarity to the updated topic embeddings.
+
+        Arguments:
+            docs: The documents used when calling `fit` or `fit_transform`.
+            topics_to_split: Either a single topic ID to split (including `-1` to cluster
+                             outliers) or a dictionary mapping each topic ID to its number of
+                             sub-topics.
+            nr_topics: Number of sub-topics when `topics_to_split` is a single topic ID
+                       (at least 2). Ignored when `topics_to_split` is a dictionary.
+            embeddings: Optional precomputed embeddings for `docs`. When omitted, only the
+                        documents belonging to the split topics are embedded.
+            images: Images used when calling `fit` or `fit_transform`.
+            audio: Audio paths used when calling `fit` or `fit_transform`.
+            video: Video paths used when calling `fit` or `fit_transform`.
+            code: Source code used when calling `fit` or `fit_transform`.
+            renumber: Whether to renumber topics by frequency after splitting. Set to
+                      `False` to keep untouched topic IDs in place and give the new
+                      sub-topics fresh IDs above the current maximum.
+
+        Returns:
+            The sorted new topic IDs when `topics_to_split` is an integer, or a dictionary
+            mapping each original topic ID to its sorted new topic IDs.
+
+        Examples:
+        ```python
+        new_topic_ids = topic_model.split_topics(docs, 0, nr_topics=3)
+        batch_ids = topic_model.split_topics(docs, {0: 3, 4: 2}, renumber=False)
+        ```
+        """
+        check_is_fitted(self)
+        check_documents_type(docs)
+        is_batch = isinstance(topics_to_split, dict)
+        raw_splits = list(topics_to_split.items()) if is_batch else [(topics_to_split, nr_topics)]
+        if not raw_splits:
+            raise ValueError("`topics_to_split` cannot be empty.")
+
+        splits = {}
+        for topic_id, count in raw_splits:
+            if topic_id not in self._topics:
+                raise ValueError(f"Topic {topic_id} does not exist.")
+            if isinstance(count, bool) or not isinstance(count, (int, np.integer)) or count < 2:
+                raise ValueError("`nr_topics` must be an integer of at least 2.")
+            splits[int(topic_id)] = int(count)
+
+        corpus = Corpus.from_inputs(
+            documents=docs, images=images, audio=audio, video=video, code=code, embeddings=embeddings
+        )
+        predictions = list(self._topics.predictions)
+        if len(corpus) != len(predictions):
+            raise ValueError(
+                f"Number of documents ({len(corpus)}) does not match fitted topics ({len(predictions)})."
+            )
+
+        members = {topic_id: [] for topic_id in splits}
+        for index, topic_id in enumerate(predictions):
+            if topic_id in members:
+                members[topic_id].append(index)
+        for topic_id, count in splits.items():
+            nr_members = len(members[topic_id])
+            if nr_members < count:
+                raise ValueError(
+                    f"Topic {topic_id} has {nr_members} document(s) and cannot be split into {count}."
+                )
+
+        # Reuse passed embeddings, or embed only the rows belonging to the split topics
+        if corpus.embeddings is None:
+            if self.embedding_model is None or type(self.embedding_model) is BaseEmbedder:
+                raise ValueError(
+                    "Pass `embeddings` or instantiate BERTopic with an `embedding_model` to split a topic."
+                )
+            target_indices = sorted(index for indices in members.values() for index in indices)
+            target_embeddings = self._embed_corpus(
+                corpus.get_corpus_by_indices(target_indices), verbose=self.verbose
+            )
+            topic_embeddings = {topic.id: topic.embedding for topic in self._topics}
+            doc_embeddings = np.array([topic_embeddings[topic_id] for topic_id in predictions])
+            doc_embeddings[target_indices] = target_embeddings
+            corpus.embeddings = doc_embeddings
+
+        # Cluster L2-normalized member embeddings and assign fresh non-negative topic IDs
+        next_id = max([-1, *self._topics.topics]) + 1
+        created_ids = {}
+        for topic_id, count in splits.items():
+            sub_labels = KMeans(n_clusters=count, n_init=10, random_state=42).fit_predict(
+                normalize(corpus.embeddings[members[topic_id]], norm="l2")
+            )
+            created_ids[topic_id] = list(range(next_id, next_id + count))
+            for row_index, sub_label in zip(members[topic_id], sub_labels):
+                predictions[row_index] = next_id + int(sub_label)
+            next_id += count
+
+        # Update Topics, switch transform to topic-embedding similarity, and recompute representations
+        self._topics.assign(predictions, probabilities=None)
+        self.hdbscan_model = BaseCluster()
+        created_topics = {
+            topic_id: [self._topics[new_id] for new_id in new_ids if new_id in self._topics]
+            for topic_id, new_ids in created_ids.items()
+        }
+        if renumber:
+            self._topics.sort_by_frequency()
+        final_ids = {
+            topic_id: sorted(topic.id for topic in sub_topics)
+            for topic_id, sub_topics in created_topics.items()
+        }
+
+        self._extract_representations(corpus)
+        self._save_representative_docs(corpus)
+        new_topics = final_ids if is_batch else next(iter(final_ids.values()))
+        params = (
+            {"topics_to_split": splits, "renumber": renumber, "new_topics": new_topics}
+            if is_batch
+            else {
+                "topics_to_split": int(topics_to_split),
+                "nr_topics": int(nr_topics),
+                "renumber": renumber,
+                "new_topics": new_topics,
+            }
+        )
+        self._topics.record("split_topics", params)
+        return new_topics
+
+    def delete_topics(self, topics_to_delete: list[int] | int, *, renumber: bool = True) -> None:
         """Delete topics from the topic model.
 
         The deleted topics will be mapped to -1 (outlier topic). Document predictions
-        for deleted topics become -1. Remaining topics are renumbered by frequency.
+        for deleted topics become -1. Remaining topics are renumbered by frequency
+        unless `renumber=False`.
 
         Arguments:
             topics_to_delete: List of topic IDs to delete or a single topic ID.
+            renumber: Whether to renumber remaining topics by frequency after deleting.
+                      Set to `False` to keep their existing IDs in place.
 
         Examples:
         ```python
@@ -1654,12 +1863,57 @@ class BERTopic:
         ```
         """
         check_is_fitted(self)
+        if isinstance(topics_to_delete, (int, np.integer)):
+            topic_ids = [topics_to_delete]
+        elif isinstance(topics_to_delete, Iterable) and not isinstance(topics_to_delete, (str, bytes)):
+            topic_ids = list(topics_to_delete)
+        else:
+            raise ValueError("`topics_to_delete` must be a topic ID or a list of topic IDs.")
+        if not topic_ids:
+            raise ValueError("`topics_to_delete` cannot be empty.")
+        if any(isinstance(topic_id, (int, np.integer)) and topic_id == -1 for topic_id in topic_ids):
+            raise ValueError("Cannot delete the outlier topic (-1).")
+        missing = [topic_id for topic_id in topic_ids if topic_id not in self._topics]
+        if missing:
+            raise ValueError(f"Unknown topic ID(s): {missing}")
 
-        self._topics.delete(topics_to_delete)
-        self._topics.sort_by_frequency()
+        normalized_ids = [int(topic_id) for topic_id in topic_ids]
+        self._topics.delete(normalized_ids)
+        if renumber:
+            self._topics.sort_by_frequency()
 
         # A hierarchy made earlier describes topics that may no longer exist
         self._hierarchy = None
+        self._topics.record("delete_topics", {"topics_to_delete": normalized_ids, "renumber": renumber})
+
+    def sort_topics(self) -> dict[int, int]:
+        """Renumber topics by descending frequency and return the old-to-new ID mapping.
+
+        The outlier topic stays at -1, zero-shot topics stay first in their current
+        order, and normal topics are numbered consecutively from largest to smallest.
+        Each topic keeps its representations, custom label, and embedding.
+
+        Returns:
+            A mapping from each previous topic ID to its new topic ID.
+
+        Examples:
+        ```python
+        topic_model.delete_topics([2], renumber=False)
+        topic_model.set_topic_labels({0: "Space", 1: "Sports", 3: "Cooking"})
+        mapping = topic_model.sort_topics()
+        ```
+        """
+        check_is_fitted(self)
+        before = {topic.id: topic for topic in self._topics}
+        self._topics.sort_by_frequency()
+
+        # A hierarchy made earlier uses the previous topic IDs
+        self._hierarchy = None
+        mapping = {old_id: topic.id for old_id, topic in before.items()}
+        self._topics.record(
+            "sort_topics", {"renumbered": sum(old_id != new_id for old_id, new_id in mapping.items())}
+        )
+        return mapping
 
     def reduce_topics(
         self,
@@ -1732,6 +1986,7 @@ class BERTopic:
         # Reduce number of topics
         self._reduce_topics(corpus, use_ctfidf)
         self._save_representative_docs(corpus)
+        self._topics.record("reduce_topics", {"nr_topics": nr_topics, "use_ctfidf": use_ctfidf})
 
         # TODO: Check if zeroshot probabilities need to be updated
         # corpus = zeroshot.update_probabilities(topic_model=self, corpus=corpus, zeroshot_docs=zeroshot_docs)
@@ -2328,6 +2583,10 @@ class BERTopic:
             verbose = any(m.verbose for m in models)
             merged_model.embedding_model = select_backend(embedding_model, verbose=verbose)
 
+        merged_model._topics.history = []
+        merged_model._topics.record(
+            "merge_models", {"nr_models": len(models), "min_similarity": float(min_similarity)}
+        )
         return merged_model
 
     def push_to_hf_hub(
