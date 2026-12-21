@@ -22,6 +22,7 @@ from bertopic._config import get_output
 import scipy.sparse as sp
 
 
+from collections import defaultdict
 from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
@@ -226,6 +227,8 @@ class BERTopic:
                            NOTE: You can also pass in any clustering algorithm as long as it has
                            `.fit` and `.predict` functions along with the `.labels_` variable.
             vectorizer_model: Pass in a custom `CountVectorizer` instead of the default model.
+                              It is fitted on one joined string per topic, so `min_df` and `max_df`
+                              count topics rather than individual documents.
             ctfidf_model: Pass in a custom ClassTfidfTransformer instead of the default model.
             representation_model: Pass in a model that fine-tunes the topic representations
                                   calculated through c-TF-IDF. Models from `bertopic.representation`
@@ -986,7 +989,7 @@ class BERTopic:
         Note that the search query is typically more accurate if the
         search_term consists of a phrase or multiple words.
         """
-        if self.embedding_model is None:
+        if self.embedding_model is None or type(self.embedding_model) is BaseEmbedder:
             raise Exception("This method can only be used if you did not use custom embeddings.")
 
         # The outlier topic holds what fits no topic, so it is not a topic to find
@@ -1013,7 +1016,7 @@ class BERTopic:
         docs: list[str],
         images: list | None = None,
         topics: list[int] | None = None,
-        top_n_words: int = 10,
+        top_n_words: int | None = None,
         n_gram_range: tuple[int, int] | None = None,
         vectorizer_model: CountVectorizer = None,
         ctfidf_model: ClassTfidfTransformer = None,
@@ -1041,11 +1044,14 @@ class BERTopic:
             code: The source code you used when calling either `fit` or `fit_transform`
             topics: A list of topics where each topic is related to a document in `docs`.
                     Use this variable to change or map the topics.
-            top_n_words: The number of words per topic to extract. Setting this
-                         too high can negatively impact topic embeddings as topics
-                         are typically best represented by at most 10 words.
+            top_n_words: The number of words per topic to extract. Keeps the model's
+                         current value when omitted. Setting this too high can negatively
+                         impact topic embeddings as topics are typically best represented
+                         by at most 10 words.
             n_gram_range: The n-gram range for a new CountVectorizer, replacing the model's own.
-            vectorizer_model: Pass in your own CountVectorizer from scikit-learn
+            vectorizer_model: Pass in your own CountVectorizer from scikit-learn. It is fitted on
+                              one joined string per topic, so `min_df` and `max_df` count topics
+                              rather than individual documents.
             ctfidf_model: Pass in your own c-TF-IDF model to update the representations
             representation_model: Pass in a model that fine-tunes the topic representations
                                   calculated through c-TF-IDF. Models from `bertopic.representation`
@@ -1095,6 +1101,10 @@ class BERTopic:
         has_custom_topics = topics is not None
 
         # Update models
+        if top_n_words is None:
+            top_n_words = self.top_n_words
+        if top_n_words < 1:
+            raise ValueError("`top_n_words` must be at least 1.")
         if top_n_words > 100:
             logger.warning(
                 "Note that extracting more than 100 words from a sparse can slow down computation quite a bit."
@@ -1103,6 +1113,8 @@ class BERTopic:
         if n_gram_range:
             vectorizer_model = vectorizer_model or CountVectorizer(ngram_range=n_gram_range)
         self.vectorizer_model = vectorizer_model or self.vectorizer_model
+        if vectorizer_model is not None and hasattr(self.vectorizer_model, "ngram_range"):
+            self.n_gram_range = self.vectorizer_model.ngram_range
         self.ctfidf_model = ctfidf_model or self.ctfidf_model
         self.representation_model = representation_model or self.representation_model
 
@@ -2488,7 +2500,7 @@ class BERTopic:
                         'serialization="safetensors", and load that folder instead. See '
                         "https://maartengr.github.io/BERTopic/migration.html#saved-models"
                     ) from error
-            if embedding_model:
+            if embedding_model is not None:
                 topic_model.embedding_model = select_backend(embedding_model, verbose=topic_model.verbose)
             return topic_model
 
@@ -2972,17 +2984,24 @@ class BERTopic:
         repr_docs_indices = []
         repr_docs_mappings = {}
         repr_docs_ids = []
-        topic_ids = corpus.topic_ids()
+        # Group row indices by topic once instead of scanning the corpus per topic
+        rows_by_topic = defaultdict(list)
+        if corpus.topics is not None:
+            for row_index, topic_id in enumerate(corpus.topics):
+                rows_by_topic[int(topic_id)].append(row_index)
 
-        for index, topic_id in enumerate(topic_ids):
-            # Slice data from the rows with text, since a topic's media is only ever described
+        for index, topic_id in enumerate(sorted(rows_by_topic)):
+            # Sample deterministically from rows with text, since media is only described
             # for a sample; a topic with no text at all falls back to every row
-            selection = corpus.get_topic(topic_id, nr_samples=nr_samples, with_text=True)
-            if len(selection.documents) == 0:
-                selection = corpus.get_topic(topic_id, nr_samples=nr_samples)
+            row_indices = rows_by_topic[topic_id]
+            row_indices = [row for row in row_indices if corpus.documents[row]] or row_indices
+            if nr_samples is not None and len(row_indices) > nr_samples:
+                sampled = np.random.default_rng(42).choice(len(row_indices), size=nr_samples, replace=False)
+                row_indices = [row_indices[sample_index] for sample_index in sampled]
+            selected_docs = [corpus.documents[row] for row in row_indices]
 
             # Repeated documents, such as cross-posts, are candidates only once
-            documents = list(dict.fromkeys(selection.documents))
+            documents = list(dict.fromkeys(selected_docs))
 
             # Calculate similarity
             nr_docs = nr_repr_docs if len(documents) > nr_repr_docs else len(documents)
@@ -3006,20 +3025,13 @@ class BERTopic:
                 docs = [documents[index] for index in indices]
 
             doc_ids = [
-                selection.original_indices[index]
-                for index, doc in enumerate(selection.documents)
-                if doc in docs
+                corpus.original_indices[row] for row, doc in zip(row_indices, selected_docs) if doc in docs
             ]
             repr_docs_ids.append(doc_ids)
+            start = len(repr_docs)
             repr_docs.extend(docs)
-            repr_docs_indices.append(
-                [repr_docs_indices[-1][-1] + i + 1 if index != 0 else i for i in range(nr_docs)]
-            )
-
-        # Create mapping from topic to representative documents
-        repr_docs_mappings = {
-            topic_id: repr_docs[i[0] : i[-1] + 1] for topic_id, i in zip(topic_ids, repr_docs_indices)
-        }
+            repr_docs_indices.append(list(range(start, len(repr_docs))))
+            repr_docs_mappings[topic_id] = docs
 
         return repr_docs_mappings, repr_docs, repr_docs_indices, repr_docs_ids
 
@@ -3056,6 +3068,20 @@ class BERTopic:
         if partial_fit:
             X = self.vectorizer_model.partial_fit(documents).update_bow(documents)
         elif fit:
+            nr_topics = len(documents)
+            min_df = getattr(self.vectorizer_model, "min_df", 1)
+            max_df = getattr(self.vectorizer_model, "max_df", 1.0)
+            min_count = min_df * nr_topics if isinstance(min_df, (float, np.floating)) else min_df
+            max_count = max_df * nr_topics if isinstance(max_df, (float, np.floating)) else max_df
+            real = (int, float, np.integer, np.floating)
+            if (isinstance(min_count, real) and not isinstance(min_df, bool) and min_count > 1) or (
+                isinstance(max_count, real) and not isinstance(max_df, bool) and max_count < nr_topics
+            ):
+                logger.warning(
+                    f"`vectorizer_model` is fitted on {nr_topics} joined topic documents, not individual "
+                    f"documents, so `min_df={min_df}` and `max_df={max_df}` count topics and can drop "
+                    "topic-specific words. Use `max_features` to limit vocabulary size instead."
+                )
             X = self.vectorizer_model.fit_transform(documents)
         else:
             X = self.vectorizer_model.transform(documents)

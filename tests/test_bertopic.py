@@ -925,3 +925,265 @@ def test_edit_methods_work_with_polars_output():
         ]
     finally:
         bertopic.set_output("pandas")
+
+
+def test_extract_representative_docs_groups_in_one_pass(monkeypatch):
+    """Representative doc extraction avoids per-topic slicing and samples text rows repeatably."""
+    from bertopic._corpus import Corpus
+
+    text_docs = [f"planet orbit rocket token{index}" for index in range(10)]
+    docs = ["", text_docs[0], *text_docs, "", "", "", ""]
+    topics = [0] * 13 + [1] * 3
+    embeddings = np.tile(np.array([1.0, 0.0]), (len(docs), 1))
+    embeddings[13:] = [0.0, 1.0]
+
+    model = BERTopic(umap_model=BaseDimensionalityReduction(), hdbscan_model=BaseCluster())
+    model.fit(docs, embeddings=embeddings, y=topics)
+
+    original_indices = np.arange(100, 100 + len(docs))
+    corpus = Corpus(documents=docs, topics=topics, original_indices=original_indices)
+    text_rows = [row for row in range(13) if docs[row]]
+    sampled_rows = [text_rows[index] for index in np.random.default_rng(42).choice(len(text_rows), 5, False)]
+    sampled_docs = [docs[row] for row in sampled_rows]
+
+    def forbid_select(*args, **kwargs):
+        raise AssertionError("Corpus._select should not be called per topic")
+
+    monkeypatch.setattr(Corpus, "_select", forbid_select)
+    runs = [
+        model._extract_representative_docs(
+            c_tf_idf=model._topics.c_tf_idf, corpus=corpus, nr_samples=5, nr_repr_docs=2
+        )
+        for _ in range(3)
+    ]
+    assert runs[0] == runs[1] == runs[2]
+    mappings, flat_docs, flat_indices, doc_ids = runs[0]
+
+    assert len(mappings[0]) == 2 and len(set(mappings[0])) == 2
+    assert all(mappings[0]) and set(mappings[0]) <= set(sampled_docs)
+    assert mappings[1] == [""]
+    assert flat_docs == mappings[0] + mappings[1]
+    assert flat_indices == [[0, 1], [2]]
+    assert list(doc_ids[0]) == [original_indices[row] for row in sampled_rows if docs[row] in mappings[0]]
+    assert list(doc_ids[1]) == [113, 114, 115]
+
+    # Below nr_samples, every text row is kept in original order (deduplicated as candidates)
+    _, _, full_indices, full_ids = model._extract_representative_docs(
+        c_tf_idf=model._topics.c_tf_idf, corpus=corpus, nr_samples=100, nr_repr_docs=20
+    )
+    assert full_indices == [list(range(10)), [10]]
+    assert list(full_ids[0]) == [original_indices[row] for row in text_rows]
+
+    empty_result = model._extract_representative_docs(
+        c_tf_idf=model._topics.c_tf_idf, corpus=Corpus(documents=["alpha"])
+    )
+    assert empty_result == ({}, [], [], [])
+
+
+def test_c_tf_idf_warns_when_min_df_or_max_df_filters_topics(caplog):
+    """Warn when `min_df` or `max_df` filters across joined topics during `fit`, not otherwise."""
+    import logging
+
+    from sklearn.feature_extraction.text import CountVectorizer
+
+    from bertopic.vectorizers import OnlineCountVectorizer
+
+    docs = ["common alpha one", "common beta two", "common gamma three", "common delta four"]
+    embeddings = np.eye(4)
+    topics = [0, 1, 2, 3]
+
+    def fit_warnings(vectorizer):
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger="BERTopic"):
+            model = BERTopic(
+                umap_model=BaseDimensionalityReduction(),
+                hdbscan_model=BaseCluster(),
+                vectorizer_model=vectorizer,
+                verbose=False,
+            )
+            model.fit(docs, embeddings=embeddings, y=topics)
+        return [record.getMessage() for record in caplog.records if "count topics" in record.getMessage()]
+
+    for vectorizer in (
+        CountVectorizer(min_df=2),
+        CountVectorizer(min_df=0.6),
+        CountVectorizer(max_df=0.5),
+        CountVectorizer(max_df=2),
+    ):
+        messages = fit_warnings(vectorizer)
+        assert len(messages) == 1
+        assert "4 joined topic documents" in messages[0]
+
+    # Warning also fires before scikit-learn rejects a min_df larger than the topic count
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="BERTopic"), pytest.raises(ValueError):
+        BERTopic(
+            umap_model=BaseDimensionalityReduction(),
+            hdbscan_model=BaseCluster(),
+            vectorizer_model=CountVectorizer(min_df=10),
+        ).fit(docs, embeddings=embeddings, y=topics)
+    assert any("4 joined topic documents" in record.getMessage() for record in caplog.records)
+
+    class CustomVectorizer:
+        def __init__(self):
+            self._inner = CountVectorizer()
+
+        def fit_transform(self, raw_documents):
+            return self._inner.fit_transform(raw_documents)
+
+        def transform(self, raw_documents):
+            return self._inner.transform(raw_documents)
+
+        def get_feature_names_out(self):
+            return self._inner.get_feature_names_out()
+
+    for vectorizer in (
+        CountVectorizer(),
+        CountVectorizer(min_df=0.0, max_df=4),
+        CountVectorizer(min_df=0.2),
+        CustomVectorizer(),
+    ):
+        assert fit_warnings(vectorizer) == []
+
+    # Transform-only and partial_fit calls do not warn
+    model = BERTopic(
+        umap_model=BaseDimensionalityReduction(),
+        hdbscan_model=BaseCluster(),
+        vectorizer_model=CountVectorizer(min_df=2),
+    ).fit(docs, embeddings=embeddings, y=topics)
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="BERTopic"):
+        model._c_tf_idf({0: "common alpha"}, fit=False)
+        online = BERTopic(vectorizer_model=OnlineCountVectorizer(min_df=2))
+        online._c_tf_idf({0: "common alpha", 1: "common beta"}, partial_fit=True)
+    assert not any("count topics" in record.getMessage() for record in caplog.records)
+
+
+def test_load_pickle_keeps_falsy_embedding_model(tmp_path):
+    """`BERTopic.load` attaches a passed `embedding_model` to a pickle even when `bool(model)` is False."""
+    from bertopic.backend import BaseEmbedder
+
+    class FalsyEmbedder(BaseEmbedder):
+        def __len__(self):
+            return 0
+
+        def embed(self, documents, verbose=False):
+            return np.zeros((len(documents), 4))
+
+    docs, topics, embeddings = _mixed_topic_corpus()
+    model = BERTopic(umap_model=BaseDimensionalityReduction(), hdbscan_model=BaseCluster())
+    model.fit(docs, embeddings=embeddings, y=topics)
+
+    path = tmp_path / "model.pkl"
+    model.save(str(path), serialization="pickle", save_embedding_model=False)
+
+    embedder = FalsyEmbedder()
+    assert not bool(embedder)
+    loaded = BERTopic.load(str(path), embedding_model=embedder)
+    assert loaded.embedding_model is embedder
+
+
+def test_save_safetensors_with_max_features_round_trips(tmp_path):
+    """`save_ctfidf=True` serializes `np.int64` vocabulary indices produced by `max_features`."""
+    from sklearn.feature_extraction.text import CountVectorizer
+
+    docs, topics, embeddings = _mixed_topic_corpus()
+    model = BERTopic(
+        umap_model=BaseDimensionalityReduction(),
+        hdbscan_model=BaseCluster(),
+        vectorizer_model=CountVectorizer(max_features=20),
+    ).fit(docs, embeddings=embeddings, y=topics)
+
+    save_dir = tmp_path / "model_dir"
+    model.save(str(save_dir), serialization="safetensors", save_ctfidf=True, save_embedding_model=False)
+    loaded = BERTopic.load(str(save_dir))
+    loaded.topics.check()
+    assert loaded.vectorizer_model.max_features == 20
+    assert len(loaded.vectorizer_model.vocabulary_) == 20
+    assert all(type(index) is int for index in loaded.vectorizer_model.vocabulary_.values())
+
+
+def test_update_topics_keeps_top_n_words_when_omitted():
+    """`update_topics` preserves `top_n_words` when omitted and rejects values below 1."""
+    docs, topics, embeddings = _mixed_topic_corpus()
+    model = BERTopic(
+        top_n_words=6, umap_model=BaseDimensionalityReduction(), hdbscan_model=BaseCluster()
+    ).fit(docs, embeddings=embeddings, y=topics)
+
+    model.update_topics(docs, n_gram_range=(1, 2))
+    assert model.top_n_words == 6
+    assert "top_n_words" not in model.history_[-1]["params"]
+    with pytest.raises(ValueError, match="top_n_words"):
+        model.update_topics(docs, top_n_words=0)
+    assert model.top_n_words == 6
+
+
+def test_update_topics_syncs_n_gram_range(tmp_path):
+    """`update_topics` keeps `n_gram_range` aligned with the vectorizer across save and load."""
+    from sklearn.feature_extraction.text import CountVectorizer
+
+    docs, topics, embeddings = _mixed_topic_corpus()
+    model = BERTopic(umap_model=BaseDimensionalityReduction(), hdbscan_model=BaseCluster()).fit(
+        docs, embeddings=embeddings, y=topics
+    )
+    assert model.n_gram_range == (1, 1)
+
+    model.update_topics(docs, n_gram_range=(1, 2))
+    assert model.n_gram_range == (1, 2)
+
+    save_dir = tmp_path / "model_dir"
+    model.save(str(save_dir), serialization="safetensors", save_ctfidf=True, save_embedding_model=False)
+    loaded = BERTopic.load(str(save_dir))
+    assert loaded.n_gram_range == (1, 2)
+    assert loaded.vectorizer_model.ngram_range == (1, 2)
+
+    model.update_topics(docs, vectorizer_model=CountVectorizer(ngram_range=(2, 2)))
+    assert model.n_gram_range == (2, 2)
+
+
+def test_default_embedding_model_and_match_outlier_embeddings():
+    """Shared default model constant and outlier matching handle topic ID gaps and empty models."""
+    from bertopic.backend._utils import DEFAULT_EMBEDDING_MODEL
+    from bertopic.variations._outliers import match_outlier_embeddings
+
+    assert DEFAULT_EMBEDDING_MODEL == "google/embeddinggemma-2"
+
+    docs, topics, embeddings = _mixed_topic_corpus()
+    model = BERTopic(umap_model=BaseDimensionalityReduction(), hdbscan_model=BaseCluster()).fit(
+        docs, embeddings=embeddings, y=topics
+    )
+    model.split_topics(docs, 0, nr_topics=2, embeddings=embeddings, renumber=False)
+
+    # match_outlier_embeddings respects topic ID gaps (topic 0 was split into 2 and 3)
+    target = model.topics[3].embedding[None, :]
+    matched_ids, scores = match_outlier_embeddings(model, target)
+    assert matched_ids == [3] and scores[0] == pytest.approx(1.0, abs=1e-5)
+
+    # All-outlier models raise a clear error instead of failing inside argmax
+    model.delete_topics(model.topics.topic_ids(outliers=False))
+    with pytest.raises(ValueError, match="No non-outlier topics"):
+        model.reduce_outliers(docs, model.topics_, strategy="embeddings", embeddings=embeddings)
+    with pytest.raises(ValueError, match="No non-outlier topics"):
+        match_outlier_embeddings(model, embeddings[:1])
+
+
+def test_placeholder_embedder_guards_find_topics_and_reduce_outliers(tmp_path):
+    """A safetensors model loaded without an embedder fails cleanly when asked to embed."""
+    from bertopic.backend import BaseEmbedder
+
+    docs, topics, embeddings = _mixed_topic_corpus()
+    model = BERTopic(umap_model=BaseDimensionalityReduction(), hdbscan_model=BaseCluster()).fit(
+        docs, embeddings=embeddings, y=topics
+    )
+    save_dir = tmp_path / "model_dir"
+    model.save(str(save_dir), serialization="safetensors", save_ctfidf=True, save_embedding_model=False)
+    loaded = BERTopic.load(str(save_dir))
+    assert type(loaded.embedding_model) is BaseEmbedder
+
+    with pytest.raises(Exception, match="custom embeddings"):
+        loaded.find_topics("space")
+    with pytest.raises(ValueError, match="embedding_model"):
+        loaded.reduce_outliers(docs, loaded.topics_, strategy="embeddings")
+
+    reassigned = loaded.reduce_outliers(docs, loaded.topics_, strategy="embeddings", embeddings=embeddings)
+    assert -1 not in reassigned
