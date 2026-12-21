@@ -2,6 +2,7 @@
 See: https://maartengr.github.io/BERTopic/getting_started/zeroshot/zeroshot.html.
 """
 
+from collections import Counter
 import numpy as np
 from sklearn.metrics.pairwise import cosine_similarity
 from bertopic._topics import Topics
@@ -18,7 +19,9 @@ logger = MyLogger()
 logger.configure("WARNING")
 
 
-def zeroshot_tm(topic_model: "BERTopic", corpus: Corpus) -> tuple[Corpus, Corpus]:
+def zeroshot_tm(
+    topic_model: "BERTopic", corpus: Corpus
+) -> tuple[Corpus, tuple[dict[int, int], list[str]] | None]:
     """Find documents that could be assigned to either one of the topics in topic_model.zeroshot_topic_list.
 
     We transform the topics in `topic_model.zeroshot_topic_list` to embeddings and
@@ -30,13 +33,12 @@ def zeroshot_tm(topic_model: "BERTopic", corpus: Corpus) -> tuple[Corpus, Corpus
         corpus: The documents and their embeddings
 
     Returns:
-        cluster_data: Documents containing documents to be clustered
-        zeroshot_data: Documents containing documents assigned to zero-shot topics
+        cluster_corpus: Rows left to be clustered
+        zeroshot_assignments: `(assigned_topics, zeroshot_labels)` mapping matched row indices to
+            frequency-ranked topic IDs, or `None` when no row matched a zero-shot topic
     """
-    zeroshot_data = Corpus()
     if not topic_model._is_zeroshot():
-        cluster_data = corpus
-        return cluster_data, zeroshot_data
+        return corpus, None
 
     logger.info(
         "Zeroshot Step 1 - Finding documents that could be assigned to either one of the zero-shot topics"
@@ -54,86 +56,78 @@ def zeroshot_tm(topic_model: "BERTopic", corpus: Corpus) -> tuple[Corpus, Corpus
         index for index, value in enumerate(assignment_vals) if value < topic_model.zeroshot_min_similarity
     ]
 
-    # Assign topics to zero-shot documents
-    zeroshot_data = Corpus()
-    if len(assigned_ids) > 0:
-        zeroshot_documents = corpus.get_documents_by_indices(assigned_ids)
-        matched, zeroshot_topics = np.unique(assignment[assigned_ids], return_inverse=True)
+    # Rank matched zero-shot topics by descending frequency so ID 0 is the largest
+    zeroshot_assignments = None
+    if assigned_ids:
+        counts = Counter(assignment[assigned_ids].tolist())
+        matched = sorted(counts, key=lambda index: (-counts[index], index))
+        topic_ids = {label_index: topic_id for topic_id, label_index in enumerate(matched)}
         zeroshot_labels = [topic_model.zeroshot_topic_list[index] for index in matched]
-        zeroshot_data = Corpus(
-            documents=zeroshot_documents,
-            embeddings=corpus.embeddings[assigned_ids],
-            topics=zeroshot_topics,
-            original_indices=assigned_ids,
-            _zeroshot_labels=zeroshot_labels,
-        )
+        assigned_topics = {row: topic_ids[int(assignment[row])] for row in assigned_ids}
+        zeroshot_assignments = (assigned_topics, zeroshot_labels)
 
-    # Select non-assigned topics to be clustered
-    cluster_data = Corpus(
-        documents=corpus.get_documents_by_indices(non_assigned_ids),
-        embeddings=corpus.embeddings[non_assigned_ids],
-        original_indices=non_assigned_ids,
-        y=corpus.y[non_assigned_ids] if corpus.y is not None else None,
-    )
+    # Slice the unassigned rows through Corpus so every per-row channel survives
+    cluster_corpus = corpus.get_corpus_by_indices(non_assigned_ids)
     if non_assigned_ids:
-        cluster_data.umap_embeddings = topic_model.umap_model.transform(cluster_data.embeddings)
+        cluster_corpus.umap_embeddings = topic_model.umap_model.transform(cluster_corpus.embeddings)
 
     logger.info("Zeroshot Step 1 - Completed \u2713")
-    return cluster_data, zeroshot_data
+    return cluster_corpus, zeroshot_assignments
 
 
-def combine_zeroshot_topics(topic_model: "BERTopic", corpus: Corpus, zeroshot_data: Corpus) -> Corpus:
-    """Combine the zero-shot topics with the clustered topics.
+def combine_zeroshot_topics(
+    topic_model: "BERTopic",
+    cluster_corpus: Corpus,
+    zeroshot_assignments: tuple[dict[int, int], list[str]] | None,
+) -> None:
+    """Combine the zero-shot topics with the clustered topics into `topic_model._topics`.
 
-    The zero-shot topics will be inserted between the outlier topic (that may or may not exist) and the rest of the
-    topics from clustering. The rest of the topics from clustering will be given new IDs to correspond to topics
-    after zero-shot topics.
-
-    Documents and embeddings used in zero-shot topic modeling and clustering and re-merged.
+    The zero-shot topics sit between the outlier topic (when present) and the clustered topics,
+    sorted by descending frequency, while the full corpus stays intact across all rows.
 
     Arguments:
         topic_model: The BERTopic instance
-        corpus: Clustered documents
-        zeroshot_data: Documents belonging to zero-shot topics
-
-    Returns:
-        corpus: Documents containing all the original documents with their topic assignments
+        cluster_corpus: The subset of the corpus that was clustered
+        zeroshot_assignments: `(assigned_topics, zeroshot_labels)` from `zeroshot_tm`
     """
-    if len(zeroshot_data) > 0:
-        logger.info(
-            "Zeroshot Step 2 - Combining topics from zero-shot topic modeling with topics from clustering..."
-        )
+    if zeroshot_assignments is None:
+        return
 
-        # Combine data, or keep the zero-shot rows alone when every document matched a zero-shot topic
-        zeroshot_data.sort_topics_by_frequency()
-        corpus = corpus.sort_topics_by_frequency() + zeroshot_data if len(corpus) > 0 else zeroshot_data
+    logger.info(
+        "Zeroshot Step 2 - Combining topics from zero-shot topic modeling with topics from clustering..."
+    )
+    assigned_topics, zeroshot_labels = zeroshot_assignments
+    nr_zeroshot = len(zeroshot_labels)
 
-        # Create new Topics
-        topic_model._topics = Topics().initialize(corpus.topics, corpus._zeroshot_labels).sort_by_frequency()
-        corpus.topics = topic_model._topics.predictions
-        logger.info("Zeroshot Step 2 - Completed \u2713")
+    # Place zero-shot topics at 0..nr_zeroshot-1 and shift non-outlier clustered topics after them
+    combined_topics = [0] * (len(assigned_topics) + len(cluster_corpus))
+    for row_index, topic in assigned_topics.items():
+        combined_topics[row_index] = topic
+    if len(cluster_corpus) > 0:
+        for row_index, topic in zip(cluster_corpus.original_indices, topic_model._topics.predictions):
+            combined_topics[int(row_index)] = topic + nr_zeroshot if topic != -1 else -1
 
-    return corpus
+    topic_model._topics = Topics().initialize(combined_topics, zeroshot_labels).sort_by_frequency()
+    logger.info("Zeroshot Step 2 - Completed \u2713")
 
 
-def update_probabilities(topic_model: "BERTopic", corpus: Corpus, zeroshot_docs: Corpus) -> Corpus:
+def update_probabilities(
+    topic_model: "BERTopic",
+    corpus: Corpus,
+    zeroshot_assignments: tuple[dict[int, int], list[str]] | None,
+) -> None:
     """Update probabilities in the case of zero-shot topics.
 
     Arguments:
         topic_model: The BERTopic instance
-        corpus: The documents containing all topic assignments
-        zeroshot_docs: The documents assigned to zero-shot topics
-
-    Returns:
-        corpus: The documents containing updated probabilities
+        corpus: The full input corpus with embeddings
+        zeroshot_assignments: Zero-shot assignments from `zeroshot_tm`, or `None`
     """
-    # In the case of zero-shot topics, probability will come from cosine similarity,
-    # and the HDBSCAN model will be removed
-    if len(zeroshot_docs) > 0:
+    # In the case of zero-shot topics, probability comes from cosine similarity,
+    # and the HDBSCAN model is removed
+    if zeroshot_assignments is not None:
         topic_model.hdbscan_model = BaseCluster()
         sim_matrix = cosine_similarity(corpus.embeddings, topic_model._topics.embeddings)
-        corpus.probabilities = (
+        topic_model._topics.probabilities = (
             sim_matrix if topic_model.calculate_probabilities else np.max(sim_matrix, axis=1)
         )
-        topic_model._topics.probabilities = corpus.probabilities
-    return corpus

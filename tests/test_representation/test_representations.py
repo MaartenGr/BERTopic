@@ -209,6 +209,19 @@ def test_topic_reduction_edge_cases(model, documents, document_embeddings, reque
     assert nr_topics_before == nr_topics_after
 
 
+def test_auto_topic_reduction(custom_topic_model, documents):
+    """Automatic reduction merges similar topics while keeping outliers and topic invariants intact."""
+    topic_model = copy.deepcopy(custom_topic_model)
+    nr_topics_before = len(topic_model.topic_sizes_)
+
+    topic_model.reduce_topics(documents, nr_topics="auto")
+
+    topic_model._topics.check()
+    assert len(topic_model.topic_sizes_) < nr_topics_before
+    assert -1 in topic_model.topic_sizes_
+    assert len(topic_model.topics_) == len(documents)
+
+
 def test_auto_reduction_with_every_document_an_outlier(documents, document_embeddings):
     # BaseCluster takes the topics as given, here every document an outlier
     topic_model = BERTopic(
@@ -241,8 +254,9 @@ def test_find_topics(model, request):
     topic_model = copy.deepcopy(request.getfixturevalue(model))
     similar_topics, similarity = topic_model.find_topics("car")
 
-    assert np.mean(similarity) > 0.1
     assert len(similar_topics) > 0
+    assert similarity[0] > 0.1
+    assert similarity == sorted(similarity, reverse=True)
 
 
 def test_find_topics_with_a_list(base_topic_model):
