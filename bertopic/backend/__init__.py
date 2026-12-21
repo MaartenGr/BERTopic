@@ -1,50 +1,26 @@
+from importlib import import_module
+from typing import TYPE_CHECKING
+
+from bertopic._utils import NotInstalled
 from ._base import BaseEmbedder
 from ._utils import languages
-from bertopic._utils import NotInstalled
 
-# OpenAI Embeddings
-try:
-    from bertopic.backend._openai import OpenAIBackend
-except Exception:
-    msg = "`pip install openai` \n\n"
-    OpenAIBackend = NotInstalled("OpenAI", "OpenAI", custom_msg=msg)
-
-# Cohere Embeddings
-try:
+if TYPE_CHECKING:
     from bertopic.backend._cohere import CohereBackend
-except Exception:
-    msg = "`pip install cohere` \n\n"
-    CohereBackend = NotInstalled("Cohere", "Cohere", custom_msg=msg)
-
-# Multimodal Embeddings
-try:
-    from bertopic.backend._multimodal import MultiModalBackend
-except Exception:
-    msg = "`pip install bertopic[vision]` \n\n"
-    MultiModalBackend = NotInstalled("Vision", "Vision", custom_msg=msg)
-
-# Model2Vec Embeddings
-try:
-    from bertopic.backend._model2vec import Model2VecBackend
-except Exception:
-    msg = "`pip install model2vec` \n\n"
-    Model2VecBackend = NotInstalled("Model2Vec", "Model2Vec", custom_msg=msg)
-
-# FasteEmbed Embeddings
-try:
     from bertopic.backend._fastembed import FastEmbedBackend
-except Exception:
-    msg = "`pip install fastembed` \n\n"
-    FastEmbedBackend = NotInstalled("FastEmbed", "FastEmbed", custom_msg=msg)
-
-
-# Langchain Embedddings
-try:
     from bertopic.backend._langchain import LangChainBackend
-except Exception:
-    msg = "`pip install langchain` \n\n"
-    LangChainBackend = NotInstalled("LangChain", "LangChain", custom_msg=msg)
+    from bertopic.backend._model2vec import Model2VecBackend
+    from bertopic.backend._multimodal import MultiModalBackend
+    from bertopic.backend._openai import OpenAIBackend
 
+_OPTIONAL = {
+    "OpenAIBackend": ("_openai", "OpenAI", "OpenAI", "`pip install openai` \n\n"),
+    "CohereBackend": ("_cohere", "Cohere", "Cohere", "`pip install cohere` \n\n"),
+    "MultiModalBackend": ("_multimodal", "Vision", "Vision", "`pip install bertopic[vision]` \n\n"),
+    "Model2VecBackend": ("_model2vec", "Model2Vec", "Model2Vec", "`pip install model2vec` \n\n"),
+    "FastEmbedBackend": ("_fastembed", "FastEmbed", "FastEmbed", "`pip install fastembed` \n\n"),
+    "LangChainBackend": ("_langchain", "LangChain", "LangChain", "`pip install langchain` \n\n"),
+}
 
 __all__ = [
     "BaseEmbedder",
@@ -56,3 +32,21 @@ __all__ = [
     "OpenAIBackend",
     "languages",
 ]
+
+
+def __getattr__(name: str):
+    """Load optional backends on first access so importing BERTopic stays fast."""
+    if name not in _OPTIONAL:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module_name, tool, dep, custom_msg = _OPTIONAL[name]
+    try:
+        backend = getattr(import_module(f"{__name__}.{module_name}"), name)
+    except Exception:
+        backend = NotInstalled(tool, dep, custom_msg=custom_msg)
+    globals()[name] = backend
+    return backend
+
+
+def __dir__() -> list[str]:
+    """Include lazily loaded public exports in `dir(bertopic.backend)`."""
+    return sorted({*globals(), *__all__})
