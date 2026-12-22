@@ -1243,3 +1243,82 @@ print(f"after={os.environ.get('TQDM_MININTERVAL')!r}")
     )
     assert override_run.returncode == 0, override_run.stderr
     assert override_run.stdout.splitlines() == ["2|2.0", "after='2'"]
+
+
+def test_python_pca_kmeans_handoff(tmp_path, capsys, monkeypatch):
+    """A PCA + KMeans model saved from Python with minimal session.json works across CLI commands."""
+    from sklearn.cluster import KMeans
+    from sklearn.decomposition import PCA
+
+    from bertopic import BERTopic
+
+    docs_path, emb_path = _write_synthetic_corpus(tmp_path)
+    docs = load_column(docs_path, "body")
+    embeddings = np.load(emb_path)
+
+    topic_model = BERTopic(
+        embedding_model=BaseEmbedder(),
+        umap_model=PCA(n_components=5, random_state=42),
+        hdbscan_model=KMeans(n_clusters=3, random_state=42),
+    )
+    topic_model.fit_transform(docs, embeddings=embeddings)
+    assert -1 not in topic_model.topics
+
+    # Save the documented minimal session.json without docs_stat or embeddings_stat
+    session_dir = tmp_path / ".bertopic"
+    session_dir.mkdir(parents=True, exist_ok=True)
+    topic_model.save(
+        str(session_dir / "model"),
+        serialization="safetensors",
+        save_ctfidf=True,
+        save_embedding_model=False,
+    )
+    session_config = {
+        "docs": str(docs_path.resolve()),
+        "text_col": "body",
+        "embedding_model": None,
+        "embeddings": str(emb_path.resolve()),
+        "nr_documents": len(docs),
+    }
+    (session_dir / "session.json").write_text(json.dumps(session_config, indent=2) + "\n", encoding="utf-8")
+    monkeypatch.setenv("BERTOPIC_SESSION", str(session_dir))
+
+    # show works with no -1 topic and no file-stat fingerprints
+    assert main(["show"]) == 0
+    assert "Topics: 3 (plus 0 outliers, 0.0%)" in capsys.readouterr().out
+
+    # outlier_threshold is a clean no-op when the clusterer produced no outliers
+    assert _apply_plan(monkeypatch, {"outlier_threshold": 0.5}) == 0
+    assert "Outliers: 0 to reassign." in capsys.readouterr().out
+
+    # delete creates -1, and labels, sort, and check succeed in the same pass
+    assert (
+        _apply_plan(
+            monkeypatch,
+            {
+                "delete": [2],
+                "labels": {"-1": "Outliers", "0": "Topic Zero", "1": "Topic One"},
+                "sort": True,
+                "check": True,
+                "no_embed": True,
+            },
+        )
+        == 0
+    )
+    apply_out = capsys.readouterr().out
+    assert "Deleted [2]; outliers now 20." in apply_out
+    assert "Check OK: 0 error(s), 0 warning(s)." in apply_out
+
+    # export verifies reload and writes a summary covering the created -1 topic
+    export_dir = tmp_path / "exported"
+    summary_path = tmp_path / "summary.md"
+    assert main(["export", str(export_dir), "--summary", str(summary_path)]) == 0
+    assert "Verified reload: 60 docs, 2 topics, 20 outliers, 0 unlabeled." in capsys.readouterr().out
+    summary = summary_path.read_text(encoding="utf-8")
+    assert "| -1 | 20 | 33.3% | Outliers |" in summary
+
+    loaded = BERTopic.load(str(export_dir), embedding_model=BaseEmbedder())
+    loaded.topics.check()
+    assert loaded.topics.topic_ids() == [-1, 0, 1]
+    predicted, _ = loaded.transform(docs[:2], embeddings=embeddings[:2])
+    assert len(predicted) == 2 and all(int(topic_id) in loaded.topics for topic_id in predicted)
