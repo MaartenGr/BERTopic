@@ -79,7 +79,10 @@ class MaximalMarginalRelevance(BaseRepresentation):
                 self.diversity,
                 self.top_n_words,
             )
-            updated_topics[topic] = [(word, value) for word, value in topics[topic] if word in topic_words]
+            # Keep the order MMR selected the words in, not the original
+            # c-TF-IDF order, and keep each word's original score.
+            scores = dict(topics[topic])
+            updated_topics[topic] = [(word, scores[word]) for word in topic_words if word in scores]
         return updated_topics
 
 
@@ -103,6 +106,14 @@ def mmr(
     Returns:
             List[str]: The selected keywords/keyphrases
     """
+    if not words or top_n <= 0:
+        return []
+
+    # A topic can have fewer candidate words than top_n (e.g. a small
+    # vocabulary); selecting more words than there are candidates used to
+    # run out of candidates and crash in np.argmax on an empty array.
+    top_n = min(top_n, len(words))
+
     # Extract similarity within words, and between words and the document
     word_doc_similarity = cosine_similarity(word_embeddings, doc_embedding)
     word_similarity = cosine_similarity(word_embeddings)
