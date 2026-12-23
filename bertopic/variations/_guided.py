@@ -3,9 +3,8 @@ See: https://maartengr.github.io/BERTopic/getting_started/guided/guided.html.
 """
 
 import numpy as np
-from sklearn.metrics.pairwise import cosine_similarity
 from bertopic._corpus import Corpus
-from bertopic._utils import MyLogger
+from bertopic._utils import MyLogger, most_similar
 
 
 from typing import TYPE_CHECKING
@@ -49,8 +48,7 @@ def guided_tm(topic_model: "BERTopic", corpus: Corpus) -> Corpus:
         seed_topic_embeddings = np.vstack([seed_topic_embeddings, embeddings.mean(axis=0)])
 
         # Label documents that are most similar to one of the seeded topics
-        sim_matrix = cosine_similarity(embeddings, seed_topic_embeddings)
-        y = [np.argmax(sim_matrix[index]) for index in range(sim_matrix.shape[0])]
+        y, _ = most_similar(embeddings, seed_topic_embeddings)
         y = [val if val != len(seed_topic_list) else -1 for val in y]
 
         # Average the document embeddings related to the seeded topics with the

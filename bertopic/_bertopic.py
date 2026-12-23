@@ -77,6 +77,7 @@ from bertopic._utils import (
     MyLogger,
     check_documents_type,
     check_is_fitted,
+    most_similar,
     select_topic_representation,
 )
 import bertopic._save_utils as save_utils
@@ -666,13 +667,13 @@ class BERTopic:
             logger.info(
                 "Predicting topic assignments through cosine similarity of topic and document embeddings."
             )
-            sim_matrix = cosine_similarity(corpus.embeddings, np.array(self.topic_embeddings_))
-            predictions = np.array(self._topics.topic_ids())[np.argmax(sim_matrix, axis=1)]
-
+            topic_embeddings = np.array(self.topic_embeddings_)
             if self.calculate_probabilities:
-                probabilities = sim_matrix
+                probabilities = cosine_similarity(corpus.embeddings, topic_embeddings)
+                topic_indices = np.argmax(probabilities, axis=1)
             else:
-                probabilities = np.max(sim_matrix, axis=1)
+                topic_indices, probabilities = most_similar(corpus.embeddings, topic_embeddings)
+            predictions = np.array(self._topics.topic_ids())[topic_indices]
 
         # Transform with full pipeline
         else:

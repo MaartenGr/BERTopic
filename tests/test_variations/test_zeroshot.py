@@ -156,3 +156,24 @@ def test_zeroshot_when_no_document_matches():
     assert len(topic_model.topics_) == len(images)
     assert not any(topic.zeroshot_label for topic in topic_model._topics)
     assert all(topic.representations["Media"].images for topic in topic_model._topics)
+
+
+def test_zeroshot_predictions_do_not_depend_on_calculate_probabilities():
+    documents = ["red square"] * 4 + ["green circle"] * 2 + ["blue line"] * 2
+    embeddings = np.array([[1.0, 0.0, 0.1]] * 4 + [[0.0, 1.0, 0.1]] * 2 + [[0.0, 0.1, 1.0]] * 2)
+    topic_model = BERTopic(
+        embedding_model=ConstantEmbedder(),
+        umap_model=BaseDimensionalityReduction(),
+        hdbscan_model=KMeans(n_clusters=2, random_state=42),
+        zeroshot_topic_list=["red"],
+        zeroshot_min_similarity=0.8,
+    ).fit(documents, embeddings)
+    topics, probabilities = topic_model.transform(documents, embeddings)
+
+    topic_model.calculate_probabilities = True
+    full_topics, full_probabilities = topic_model.transform(documents, embeddings)
+
+    assert full_probabilities.shape == (len(documents), 3)
+    np.testing.assert_array_equal(topics, full_topics)
+    np.testing.assert_allclose(probabilities, full_probabilities.max(axis=1))
+    np.testing.assert_allclose(topic_model.probabilities_, probabilities)
