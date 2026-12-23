@@ -398,8 +398,8 @@ def test_prepare_show_and_export_round_trip(tmp_path, capsys, monkeypatch):
     assert "eom" in captured.out and "leaf" in captured.out
     assert "min_cluster_size=10, min_samples=None, selection=eom" in captured.out
     assert "Docs: 60 | Topics: 3 |" in captured.out and "Unlabeled: 3 | Inversions: 0" in captured.out
-    assert "Closest pairs (median " in captured.out and captured.out.count("<->") == 3
-    assert "Spread-out and large topics (median " in captured.out
+    assert "Closest pairs (centered cosine, median " in captured.out and captured.out.count("<->") == 3
+    assert "Spread-out and large topics (centered cosine, median " in captured.out
     assert "coh" not in captured.out
     assert "pass --model" in captured.err
     topic_row = next(line for line in captured.out.splitlines() if line.startswith("T0 | "))
@@ -680,7 +680,7 @@ def test_apply_chained_plan_order_diff_and_sort_mapping(tmp_path, capsys, monkey
     child_keyword_lines = [line for line in out.splitlines() if re.match(r"^    T\d+ \(n=", line)]
     assert len(child_keyword_lines) == 4
     assert all(word not in line for line in child_keyword_lines for word in ("rocket", "puck", "flower"))
-    assert "Closest remaining pairs (median " in out
+    assert "Closest remaining pairs (centered cosine, median " in out
     assert "Other unlabeled" not in out
     assert sorted(int(key) for key in _read_saved(session_dir)["topics"]) == [1, 3, 4, 5, 6]
 
@@ -1308,6 +1308,7 @@ def test_python_pca_kmeans_handoff(tmp_path, capsys, monkeypatch):
     )
     apply_out = capsys.readouterr().out
     assert "Deleted [2]; outliers now 20." in apply_out
+    assert "Closest remaining pairs (cosine, median " in apply_out
     assert "Check OK: 0 error(s), 0 warning(s)." in apply_out
 
     # export verifies reload and writes a summary covering the created -1 topic

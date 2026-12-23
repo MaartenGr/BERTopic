@@ -555,7 +555,8 @@ def _format_post_edit_notes(
     nr_documents = len(topic_model.topics.predictions)
     if has_structural and report["most_similar_pairs"]:
         pair_median = report["pair_similarity_median"]
-        pair_note = f" (median {pair_median:.3f})" if pair_median is not None else ""
+        pair_metric = "centered cosine" if report["overview"]["nr_topics"] >= 3 else "cosine"
+        pair_note = f" ({pair_metric}, median {pair_median:.3f})" if pair_median is not None else ""
         lines.append(f"Closest remaining pairs{pair_note}:")
         for pair in report["most_similar_pairs"]:
             first_id, second_id = pair["first_topic"], pair["second_topic"]

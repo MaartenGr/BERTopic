@@ -72,9 +72,13 @@ def count_inversions(topics: Topics) -> int:
 def mean_centroid_similarity(topics: Topics, embeddings: np.ndarray) -> dict[int, float]:
     """Compute the mean cosine similarity from each topic's documents to its topic embedding.
 
-    Lower values highlight topics whose documents are more spread out in embedding
-    space, which can be worth inspecting before deciding whether to split them.
-    This is a cluster-spread signal, not a coherence or quality metric.
+    When at least two non-outlier topics exist, the mean of the non-outlier topic
+    embeddings is subtracted from both the document and topic embeddings to remove
+    the shared direction of narrow-cone encoders. A single non-outlier topic stays
+    uncentered so its vector does not collapse to zero. Lower values highlight
+    topics whose documents are more spread out in embedding space, which can be
+    worth inspecting before deciding whether to split them. This is a cluster-spread
+    signal, not a coherence or quality metric.
 
     Arguments:
         topics: Fitted topic collection.
@@ -103,12 +107,19 @@ def mean_centroid_similarity(topics: Topics, embeddings: np.ndarray) -> dict[int
         if topic_id != -1:
             rows_by_topic[topic_id].append(row_index)
 
+    # Center on the mean topic embedding when at least two non-outlier topics exist
+    mean_embedding = topic_embeddings.mean(axis=0) if len(topic_ids) >= 2 else None
+    if mean_embedding is not None:
+        topic_embeddings = topic_embeddings - mean_embedding
+
     # Compare each topic's document embeddings against its topic embedding
     mean_similarities: dict[int, float] = {}
     for index, topic_id in enumerate(topic_ids):
         member_indices = rows_by_topic[topic_id]
         if member_indices:
             member_embeddings = np.asarray(embeddings[member_indices], dtype=np.float32)
+            if mean_embedding is not None:
+                member_embeddings = member_embeddings - mean_embedding
             centroid = topic_embeddings[index : index + 1]
             similarities = cosine_similarity(member_embeddings, centroid)
             mean_similarities[topic_id] = round(float(np.mean(similarities)), 4)
@@ -118,6 +129,11 @@ def mean_centroid_similarity(topics: Topics, embeddings: np.ndarray) -> dict[int
 
 def diagnose_topics(topics: Topics, embeddings: np.ndarray | None = None, *, top: int = 8) -> dict[str, Any]:
     """Summarize topic sizes and surface similar or spread-out topics to inspect.
+
+    Pairwise topic similarities are centered on the mean non-outlier topic
+    embedding when at least three non-outlier topics exist (two topics stay
+    uncentered because centering two vectors always yields cosine -1). Mean
+    centroid similarities are centered when at least two exist.
 
     Arguments:
         topics: Fitted topic collection.
@@ -156,6 +172,9 @@ def diagnose_topics(topics: Topics, embeddings: np.ndarray | None = None, *, top
     pair_similarity_median: float | None = None
     if len(topic_ids) >= 2 and limit:
         topic_embeddings = _get_topic_embeddings(topics, topic_ids)
+        # Center only for three or more topics because two centered vectors always have cosine -1
+        if len(topic_ids) >= 3:
+            topic_embeddings = topic_embeddings - topic_embeddings.mean(axis=0)
         similarity_matrix = cosine_similarity(topic_embeddings)
         row_indices, column_indices = np.triu_indices(len(topic_ids), k=1)
         pair_scores = similarity_matrix[row_indices, column_indices]

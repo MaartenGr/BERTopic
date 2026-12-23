@@ -93,7 +93,8 @@ def test_diagnose_topics_and_mean_centroid_similarity():
     }
     assert "largest" not in report and "smallest" not in report
     assert len(report["most_similar_pairs"]) == 2
-    assert report["pair_similarity_median"] == 0.0
+    # Centered orthogonal 3-topic vectors have pairwise cosine -0.5
+    assert report["pair_similarity_median"] == -0.5
     assert report["mean_similarities"] == similarities
     assert report["mean_similarity_median"] == 1.0
     # Singleton topic 0 is excluded from spread-out split candidates
@@ -112,7 +113,7 @@ def test_diagnose_topics_and_mean_centroid_similarity():
     pairs = [(pair["first_topic"], pair["second_topic"]) for pair in without_embeddings["most_similar_pairs"]]
     assert pairs == [(0, 5), (2, 5), (0, 2)]
     assert without_embeddings["most_similar_pairs"][-1]["similarity"] < 0
-    assert without_embeddings["pair_similarity_median"] == 0.0
+    assert without_embeddings["pair_similarity_median"] == -0.4472
     assert without_embeddings["lowest_similarity"] == []
     assert without_embeddings["mean_similarities"] == {}
     assert without_embeddings["mean_similarity_median"] is None
@@ -229,3 +230,77 @@ def test_check_topics_centers_narrow_cone_and_handles_small_label_sets():
     assert dup_report["centered"] is True
     assert dup_report["duplicate_labels"] == {"Garden": [2, 5]}
     assert dup_report["flagged_labels"] == []
+
+
+def test_diagnose_topics_centers_narrow_cone_and_small_counts():
+    # Four narrow-cone topics whose exact float32 centroid mean is [10, 0, 0, 0]
+    centroids = {
+        0: [10.0, 1.0, 0.25, 0.0],
+        1: [10.0, 1.0, -0.25, 0.0],
+        2: [10.0, -1.0, 1.0, 0.0],
+        3: [10.0, -1.0, -1.0, 0.0],
+    }
+    items = {
+        topic_id: Topic(
+            id=topic_id,
+            representations={"Main": Keywords([(f"word{topic_id}", 1.0)])},
+            embedding=np.array(vector, dtype=np.float32),
+            nr_documents=2,
+        )
+        for topic_id, vector in centroids.items()
+    }
+    predictions = [0, 0, 1, 1, 2, 2, 3, 3]
+    embeddings = np.array(
+        [
+            centroids[0],
+            centroids[0],
+            centroids[1],
+            centroids[1],
+            [10.0, -1.0, 1.0, 2.0],  # spread out in topic 2 (raw cosine > 0.98)
+            [10.0, -1.0, 1.0, -2.0],
+            centroids[3],
+            centroids[3],
+        ],
+        dtype=np.float32,
+    )
+    snapshot = embeddings.copy()
+    report = diagnose_topics(Topics(topics=items, predictions=predictions), embeddings)
+    np.testing.assert_array_equal(embeddings, snapshot)
+    top_pair = report["most_similar_pairs"][0]
+    assert (top_pair["first_topic"], top_pair["second_topic"]) == (0, 1)
+    assert top_pair["similarity"] == pytest.approx(15.0 / 17.0, abs=1e-4)
+    assert report["pair_similarity_median"] < -0.5
+    assert report["mean_similarities"][0] == 1.0
+    assert report["mean_similarities"][2] == pytest.approx(1.0 / np.sqrt(3.0), abs=1e-4)
+    assert report["lowest_similarity"][0]["id"] == 2
+
+    # Two topics keep pairwise cosine uncentered (not forced to -1) while centering member spread
+    two_items = {
+        0: Topic(id=0, embedding=np.array([10.0, 1.0, 0.0], dtype=np.float32), nr_documents=2),
+        1: Topic(id=1, embedding=np.array([10.0, -1.0, 0.0], dtype=np.float32), nr_documents=2),
+    }
+    two_embeddings = np.array(
+        [[10.0, 1.0, 0.0], [10.0, 1.0, 0.0], [10.0, -1.0, 2.0], [10.0, -1.0, -2.0]],
+        dtype=np.float32,
+    )
+    two_report = diagnose_topics(Topics(topics=two_items, predictions=[0, 0, 1, 1]), two_embeddings)
+    assert two_report["most_similar_pairs"][0]["similarity"] == pytest.approx(99.0 / 101.0, abs=1e-4)
+    assert two_report["mean_similarities"][0] == 1.0
+    assert two_report["mean_similarities"][1] == pytest.approx(1.0 / np.sqrt(5.0), abs=1e-4)
+
+    # One topic stays uncentered so its centroid does not collapse to zero
+    one_items = {0: Topic(id=0, embedding=np.array([10.0, 0.0], dtype=np.float32), nr_documents=2)}
+    one_embeddings = np.array([[10.0, 1.0], [10.0, -1.0]], dtype=np.float32)
+    one_report = diagnose_topics(Topics(topics=one_items, predictions=[0, 0]), one_embeddings)
+    assert one_report["most_similar_pairs"] == []
+    assert one_report["mean_similarities"][0] > 0.99
+
+    # Identical centroids collapse to zero and return finite 0.0 similarities without NaN
+    same_items = {
+        topic_id: Topic(id=topic_id, embedding=np.array([10.0, 0.0], dtype=np.float32), nr_documents=1)
+        for topic_id in range(3)
+    }
+    same_embeddings = np.array([[10.0, 1.0], [10.0, -1.0], [10.0, 0.5]], dtype=np.float32)
+    same_report = diagnose_topics(Topics(topics=same_items, predictions=[0, 1, 2]), same_embeddings)
+    assert all(pair["similarity"] == 0.0 for pair in same_report["most_similar_pairs"])
+    assert same_report["mean_similarities"] == {0: 0.0, 1: 0.0, 2: 0.0}

@@ -228,8 +228,10 @@ def _format_flagged_sections(
     Returns:
         Markdown lines for both inspection sections.
     """
+    nr_topics = report["overview"]["nr_topics"]
     pair_median = report["pair_similarity_median"]
-    pair_note = f"median {pair_median:.3f}, " if pair_median is not None else ""
+    pair_metric = "centered cosine" if nr_topics >= 3 else "cosine"
+    pair_note = f"{pair_metric}, median {pair_median:.3f}, " if pair_median is not None else ""
     lines = ["", f"## Closest pairs ({pair_note}merge only if same subject)"]
     for pair in pairs:
         first_id, second_id = pair["first_topic"], pair["second_topic"]
@@ -252,7 +254,8 @@ def _format_flagged_sections(
 
     mean_similarities = report["mean_similarities"]
     mean_median = report["mean_similarity_median"]
-    mean_note = f"median {mean_median:.3f}, " if mean_median is not None else ""
+    mean_metric = "centered cosine" if nr_topics >= 2 else "cosine"
+    mean_note = f"{mean_metric}, median {mean_median:.3f}, " if mean_median is not None else ""
     lines.extend(["", f"## Spread-out and large topics ({mean_note}split only if mixing distinct subjects)"])
     large_set = set(large_extra)
     for topic_id in [*(item["id"] for item in spread), *large_extra]:
