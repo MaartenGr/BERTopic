@@ -105,7 +105,9 @@ class ClassTfidfTransformer(TfidfTransformer):
             X (sparse matrix): A c-TF-IDF matrix
         """
         if self.use_idf:
-            X = normalize(X, axis=1, norm="l1", copy=False)
+            # Copy so the caller's count matrix is not modified in place;
+            # transforming the same matrix twice must give the same result.
+            X = normalize(X, axis=1, norm="l1", copy=True)
 
             if self.reduce_frequent_words:
                 X.data = np.sqrt(X.data)
