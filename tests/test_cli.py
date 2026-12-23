@@ -1396,3 +1396,100 @@ def test_cli_outlier_matching_uses_centered_cosine(tmp_path, monkeypatch, capsys
     assert _apply_plan(monkeypatch, {"outlier_threshold": 0.95}) == 0
     assert "remain 0 (0.0%)" in capsys.readouterr().out
     assert set(_read_saved(session_dir)["predictions"]) == {0}
+
+
+def test_show_outliers_appends_quantile_bands(tmp_path, monkeypatch, capsys):
+    """show -1 appends p10-p90 outlier bands once when sampling, and skips loading embeddings otherwise."""
+    angles = np.linspace(0.05, 1.4, 12)
+    docs = [
+        *(f"alpha topic word {index}" for index in range(4)),
+        *(f"beta topic term {index}" for index in range(3)),
+        *(f"gamma topic item {index}" for index in range(2)),
+        *(f"outlier {index:02d} " + "detail " * 15 for index in range(12)),
+    ]
+    labels = np.array([0, 0, 0, 0, 1, 1, 1, 2, 2, *([-1] * 12)])
+    embeddings = np.array(
+        [
+            *([[10.0, -0.25, 0.25, 0.0]] * 4),
+            *([[10.0, 2.0, -0.125, 0.0]] * 3),
+            *([[10.0, -1.75, -0.125, 0.0]] * 2),
+            *([10.0, float(np.cos(angle)), 0.0, float(np.sin(angle))] for angle in angles),
+        ],
+        dtype=np.float32,
+    )
+    docs_path = tmp_path / "docs.jsonl"
+    docs_path.write_text("".join(json.dumps({"text": text}) + "\n" for text in docs), encoding="utf-8")
+    emb_path = tmp_path / "embeddings.npy"
+    np.save(emb_path, embeddings)
+
+    session_dir = tmp_path / ".bertopic"
+    topic_model = session.fit_topic_model(docs, embeddings, labels, 2, None)
+    save_model(topic_model, session_dir, None)
+    session.write_session(
+        session_dir,
+        {
+            "docs": str(docs_path.resolve()),
+            "text_col": "text",
+            "embedding_model": None,
+            "embeddings": str(emb_path.resolve()),
+            "nr_documents": len(docs),
+        },
+    )
+    monkeypatch.setenv("BERTOPIC_SESSION", str(session_dir))
+
+    mmap_flags: list[bool] = []
+    read_calls = 0
+    real_load_embs = session.load_embeddings
+    real_read_session = session.read_session
+
+    def spy_load_embs(config, nr_docs, *, mmap=False):
+        mmap_flags.append(mmap)
+        return real_load_embs(config, nr_docs, mmap=mmap)
+
+    def spy_read_session(path):
+        nonlocal read_calls
+        read_calls += 1
+        return real_read_session(path)
+
+    monkeypatch.setattr(session, "load_embeddings", spy_load_embs)
+    monkeypatch.setattr(session, "read_session", spy_read_session)
+
+    # --sample 0 skips session.json and embeddings; non-outlier show skips embeddings
+    assert main(["show", "-1", "--docs", "0", "--sample", "0"]) == 0
+    out_nosample = capsys.readouterr().out
+    assert "T-1 (n=12)" in out_nosample and "Outlier best-match" not in out_nosample
+    assert read_calls == 0 and mmap_flags == []
+
+    assert main(["show", "0", "--sample", "2"]) == 0
+    assert "Outlier best-match" not in capsys.readouterr().out
+    assert mmap_flags == []
+
+    # show -1 with --sample > 0 loads embeddings via mmap and prints all 5 bands (p10 through p90)
+    assert main(["show", "-1", "--sample", "2", "--max-chars", "35"]) == 0
+    out = capsys.readouterr().out
+    assert mmap_flags == [True]
+    assert out.count("Outlier best-match centered cosine p10/p25/p50/p75/p90:") == 1
+    thr_lines = [line for line in out.splitlines() if line.startswith("  thr=")]
+    match_lines = [line for line in out.splitlines() if re.match(r"^    [0-9.]+ -> T\d+ ", line)]
+    assert len(thr_lines) == 5 and len(match_lines) == 10
+    assert all(len(line.split("): ", 1)[1]) == 35 for line in match_lines)
+
+    # Repeating -1 still appends the outlier-band preview only once
+    assert main(["show", "-1", "-1", "--sample", "2"]) == 0
+    assert capsys.readouterr().out.count("Outlier best-match centered cosine") == 1
+
+    # apply's post-edit preview stays on p25-p90 (4 bands) and shows 2 borderline samples per band
+    assert _apply_plan(monkeypatch, {"delete": [2]}) == 0
+    apply_out = capsys.readouterr().out
+    apply_thr = [line for line in apply_out.splitlines() if line.startswith("  thr=")]
+    apply_matches = [line for line in apply_out.splitlines() if re.match(r"^    [0-9.]+ -> T\d+ ", line)]
+    assert len(apply_thr) == 4 and len(apply_matches) == 8
+
+    # All-outlier models report no non-outlier topics without loading embeddings
+    assert _apply_plan(monkeypatch, {"delete": [0, 1]}) == 0
+    capsys.readouterr()
+    mmap_flags.clear()
+    assert main(["show", "-1", "--sample", "2"]) == 0
+    all_out = capsys.readouterr().out
+    assert "Outliers: 21 (no non-outlier topics to match against)." in all_out
+    assert mmap_flags == []

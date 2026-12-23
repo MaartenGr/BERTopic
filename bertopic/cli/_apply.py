@@ -571,7 +571,7 @@ def _format_post_edit_notes(
             docs = session.load_documents(session_config, nr_documents)
         if embeddings is None:
             embeddings = session.load_embeddings(session_config, nr_documents, mmap=True)
-        lines.extend(fmt.format_outlier_preview(topic_model, docs, embeddings, nr_samples=1))
+        lines.extend(fmt.format_outlier_preview(topic_model, docs, embeddings, nr_samples=2))
 
     if not do_check:
         unlabeled = [

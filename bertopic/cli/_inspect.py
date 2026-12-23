@@ -133,6 +133,9 @@ def _validate_clean_targets(
 def show(session_dir: Path, args: argparse.Namespace) -> None:
     """Inspect specific topics, print the compact topic table, or print the edit history.
 
+    When topic `-1` is requested with `--sample` above zero, outlier-to-nearest-topic
+    quantile bands (`p10` through `p90`) are appended once.
+
     Arguments:
         session_dir: Session directory containing `model/` (and `session.json` when sampling).
         args: Parsed `show` subcommand arguments.
@@ -140,7 +143,8 @@ def show(session_dir: Path, args: argparse.Namespace) -> None:
     if args.history and args.ids:
         raise ValueError("--history cannot be combined with topic IDs.")
 
-    topics = session.load_model(session_dir).topics
+    topic_model = session.load_model(session_dir)
+    topics = topic_model.topics
     lines: list[str] = []
 
     # Format either the edit history, the compact full-model table, or detailed topic cards
@@ -181,6 +185,7 @@ def show(session_dir: Path, args: argparse.Namespace) -> None:
             raise ValueError(f"Unknown topic ID(s): {missing_ids}")
 
         # Load the corpus only when extra random member documents are requested
+        session_config: dict[str, Any] | None = None
         docs: list[str] | None = None
         rows_by_topic: dict[int, list[int]] = defaultdict(list)
         if args.sample > 0:
@@ -203,6 +208,25 @@ def show(session_dir: Path, args: argparse.Namespace) -> None:
                     lines.append(
                         f"  sample[{row_index}]: {fmt.truncate_text(docs[row_index], args.max_chars)}"
                     )
+        # Append outlier-to-nearest-topic quantile bands once when sampling topic -1
+        if -1 in args.ids and docs is not None and session_config is not None and topics[-1].nr_documents > 0:
+            lines.append("")
+            if topics.topic_ids(outliers=False):
+                embeddings = session.load_embeddings(session_config, len(topics.predictions), mmap=True)
+                lines.extend(
+                    fmt.format_outlier_preview(
+                        topic_model,
+                        docs,
+                        embeddings,
+                        nr_samples=args.sample,
+                        max_chars=args.max_chars,
+                        include_p10=True,
+                    )
+                )
+            else:
+                lines.append(
+                    f"Outliers: {topics[-1].nr_documents:,} (no non-outlier topics to match against)."
+                )
         summary_line = (
             f"Showing {len(args.ids)} topic(s): {', '.join(f'T{topic_id}' for topic_id in args.ids)}"
         )

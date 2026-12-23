@@ -216,17 +216,22 @@ def format_outlier_preview(
     embeddings: np.ndarray,
     *,
     nr_samples: int = 2,
+    max_chars: int = EXCERPT_CHARS,
+    include_p10: bool = False,
 ) -> list[str]:
-    """Format outlier cosine quantiles and borderline matches for `p25`, `p50`, `p75`, and `p90`.
+    """Format outlier cosine quantiles and borderline matches per quantile threshold.
 
     Uses centered cosine similarity when at least two non-outlier topics exist,
-    and uncentered cosine similarity when only one exists.
+    and uncentered cosine similarity when only one exists. Shows `p25`, `p50`,
+    `p75`, and `p90` thresholds by default, or also `p10` when `include_p10=True`.
 
     Arguments:
         topic_model: Fitted `BERTopic` model.
         docs: Document strings aligned with `topic_model.topics.predictions`.
         embeddings: 2-D document embeddings (or memory map) aligned with `docs`.
         nr_samples: Number of lowest-scoring borderline matches to show per threshold.
+        max_chars: Maximum character length of each sample excerpt.
+        include_p10: Whether to include the `p10` threshold band in addition to `p25` through `p90`.
 
     Returns:
         Lines summarizing outlier similarity quantiles and sample matches.
@@ -252,7 +257,8 @@ def format_outlier_preview(
         f"(total outliers: {len(outlier_rows):,})"
     ]
 
-    thresholds = list(dict.fromkeys(max(0.0, round(value, 3)) for value in quantiles[1:]))
+    selected_quantiles = quantiles if include_p10 else quantiles[1:]
+    thresholds = list(dict.fromkeys(max(0.0, round(value, 3)) for value in selected_quantiles))
     for threshold in thresholds:
         matched_indices = np.flatnonzero((best_scores >= threshold) & (best_scores > 0))
         nr_remaining = len(outlier_rows) - len(matched_indices)
@@ -265,7 +271,7 @@ def format_outlier_preview(
         for index in borderline_indices:
             target_id = best_topics[int(index)]
             target_label = diagnostics.format_topic_label(topic_model.topics[target_id], nr_words=3)
-            excerpt = truncate_text(docs[outlier_rows[int(index)]])
+            excerpt = truncate_text(docs[outlier_rows[int(index)]], max_chars)
             lines.append(f"    {best_scores[index]:.3f} -> T{target_id} ({target_label}): {excerpt}")
     return lines
 
