@@ -1167,6 +1167,70 @@ def test_default_embedding_model_and_match_outlier_embeddings():
         match_outlier_embeddings(model, embeddings[:1])
 
 
+def test_match_outlier_embeddings_centering():
+    """Centered outlier matching removes a shared cone offset while leaving the default raw."""
+    from bertopic.variations._outliers import match_outlier_embeddings
+
+    # Three narrow-cone topics whose exact float32 centroid mean is [10, 0, 0, 0]
+    docs = [
+        *(f"alpha topic word {index}" for index in range(4)),
+        *(f"beta topic term {index}" for index in range(3)),
+        *(f"gamma topic item {index}" for index in range(2)),
+        "beta outlier query",
+        "generic outlier query",
+    ]
+    labels = [0, 0, 0, 0, 1, 1, 1, 2, 2, -1, -1]
+    embeddings = np.array(
+        [
+            *([[10.0, -0.25, 0.25, 0.0]] * 4),
+            *([[10.0, 2.0, -0.125, 0.0]] * 3),
+            *([[10.0, -1.75, -0.125, 0.0]] * 2),
+            [10.0, 0.5, 0.0, 0.0],  # aligns with topic 1 after centering, closer to topic 0 raw
+            [10.0, 0.0, 0.0, 0.5],  # near-mean and orthogonal to every centered topic
+        ],
+        dtype=np.float32,
+    )
+    model = BERTopic(umap_model=BaseDimensionalityReduction(), hdbscan_model=BaseCluster()).fit(
+        docs, embeddings=embeddings, y=labels
+    )
+    outliers = embeddings[-2:].copy()
+    snapshot = outliers.copy()
+
+    # Default center=False and reduce_outliers keep raw cosine behavior
+    raw_ids, raw_scores = match_outlier_embeddings(model, outliers)
+    assert raw_ids == [0, 0]
+    assert raw_scores[1] > raw_scores[0] > 0.99
+    reduced = model.reduce_outliers(
+        docs, labels, strategy="embeddings", threshold=0.95, embeddings=embeddings
+    )
+    assert reduced[-2:] == [0, 0]
+
+    # center=True matches topic 1 for the aligned outlier, scores the generic one 0, and does not mutate input
+    centered_ids, centered_scores = match_outlier_embeddings(model, outliers, center=True)
+    assert centered_ids[0] == 1
+    assert centered_scores[0] > 0.99
+    assert centered_scores[1] == pytest.approx(0.0, abs=1e-6)
+    np.testing.assert_array_equal(outliers, snapshot)
+
+    # 1-D inputs still fail validation when center=True instead of broadcasting to 2-D
+    with pytest.raises(ValueError):
+        match_outlier_embeddings(model, outliers[0], center=True)
+
+    # Identical centroids collapse to zero and return finite 0.0 scores
+    model.delete_topics([2], renumber=False)
+    model.topics[1].embedding = model.topics[0].embedding.copy()
+    _, identical_scores = match_outlier_embeddings(model, outliers, center=True)
+    assert np.all(np.isfinite(identical_scores))
+    np.testing.assert_allclose(identical_scores, 0.0, atol=1e-6)
+
+    # A single non-outlier topic stays uncentered so its embedding does not collapse to zero
+    model.delete_topics([1], renumber=False)
+    single_raw_ids, single_raw_scores = match_outlier_embeddings(model, outliers)
+    single_ids, single_scores = match_outlier_embeddings(model, outliers, center=True)
+    assert single_ids == single_raw_ids == [0, 0]
+    np.testing.assert_allclose(single_scores, single_raw_scores)
+
+
 def test_placeholder_embedder_guards_find_topics_and_reduce_outliers(tmp_path):
     """A safetensors model loaded without an embedder fails cleanly when asked to embed."""
     from bertopic.backend import BaseEmbedder

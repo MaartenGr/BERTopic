@@ -219,6 +219,9 @@ def format_outlier_preview(
 ) -> list[str]:
     """Format outlier cosine quantiles and borderline matches for `p25`, `p50`, `p75`, and `p90`.
 
+    Uses centered cosine similarity when at least two non-outlier topics exist,
+    and uncentered cosine similarity when only one exists.
+
     Arguments:
         topic_model: Fitted `BERTopic` model.
         docs: Document strings aligned with `topic_model.topics.predictions`.
@@ -234,16 +237,18 @@ def format_outlier_preview(
     outlier_rows = [index for index, topic_id in enumerate(predictions) if topic_id == -1]
     if not outlier_rows:
         return ["Outliers: 0 (nothing to reassign)."]
-    if not topic_model.topics.topic_ids(outliers=False):
+    topic_ids = topic_model.topics.topic_ids(outliers=False)
+    if not topic_ids:
         return [f"Outliers: {len(outlier_rows):,} (no non-outlier topics to match against)."]
 
     # Score every outlier once against all non-outlier topic embeddings
     outlier_embeddings = np.asarray(embeddings[outlier_rows], dtype=np.float32)
-    best_topics, best_scores = match_outlier_embeddings(topic_model, outlier_embeddings)
+    best_topics, best_scores = match_outlier_embeddings(topic_model, outlier_embeddings, center=True)
+    metric = "centered cosine" if len(topic_ids) >= 2 else "cosine"
     quantiles = [float(value) for value in np.percentile(best_scores, [10, 25, 50, 75, 90])]
     quantile_text = "/".join(f"{value:.3f}" for value in quantiles)
     lines = [
-        f"Outlier best-match cosine p10/p25/p50/p75/p90: {quantile_text} "
+        f"Outlier best-match {metric} p10/p25/p50/p75/p90: {quantile_text} "
         f"(total outliers: {len(outlier_rows):,})"
     ]
 

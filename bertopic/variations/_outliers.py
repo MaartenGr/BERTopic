@@ -16,13 +16,22 @@ if TYPE_CHECKING:
 
 
 def match_outlier_embeddings(
-    topic_model: "BERTopic", outlier_embeddings: np.ndarray
+    topic_model: "BERTopic", outlier_embeddings: np.ndarray, *, center: bool = False
 ) -> tuple[list[int], np.ndarray]:
     """Match each outlier embedding to its closest non-outlier topic by cosine similarity.
+
+    When `center=True` and at least two non-outlier topics exist, the mean of the
+    non-outlier topic embeddings is subtracted from both the outlier and topic
+    embeddings before computing cosine similarity. This removes the shared direction
+    of narrow-cone encoders so generic near-mean documents do not outrank closer
+    topic matches. A single non-outlier topic stays uncentered so its vector does
+    not collapse to zero.
 
     Arguments:
         topic_model: A fitted BERTopic instance with at least one non-outlier topic.
         outlier_embeddings: A 2-D array of embeddings for the outlier documents.
+        center: Whether to subtract the mean non-outlier topic embedding before
+                computing cosine similarity (applied when at least two exist).
 
     Returns:
         A tuple of `(best_topics, best_scores)` giving the closest topic ID and
@@ -32,6 +41,11 @@ def match_outlier_embeddings(
     if not topic_ids:
         raise ValueError("No non-outlier topics to assign outliers to.")
     topic_embeddings = np.asarray([topic_model._topics[topic_id].embedding for topic_id in topic_ids])
+    if center and len(topic_ids) >= 2:
+        # Keep the mean 1-D so 1-D caller inputs are not broadcast to 2-D before validation
+        mean_embedding = topic_embeddings.mean(axis=0)
+        outlier_embeddings = np.asarray(outlier_embeddings) - mean_embedding
+        topic_embeddings = topic_embeddings - mean_embedding
     similarity = cosine_similarity(outlier_embeddings, topic_embeddings)
     best_columns = np.argmax(similarity, axis=1)
     best_scores = similarity[np.arange(len(similarity)), best_columns]

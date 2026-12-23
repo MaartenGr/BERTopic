@@ -17,6 +17,7 @@ from bertopic.cli import build_parser, main
 from bertopic.cli._format import (
     INLINE_LIMIT_BYTES,
     emit_or_save,
+    format_outlier_preview,
     format_representation,
     parse_int_list,
     parse_stop_words,
@@ -688,7 +689,7 @@ def test_apply_chained_plan_order_diff_and_sort_mapping(tmp_path, capsys, monkey
     out2 = capsys.readouterr().out
     assert "T1 (" in out2 and "label cleared" in out2
     assert "Deleted [4]; outliers now " in out2
-    assert "Outlier best-match cosine p10/p25/p50/p75/p90:" in out2
+    assert "Outlier best-match centered cosine p10/p25/p50/p75/p90:" in out2
     assert _read_saved(session_dir)["topics"]["1"]["custom_label"] is None
 
     # Round 3: label before sort, verify sort prints the old->new ID mapping
@@ -1322,3 +1323,75 @@ def test_python_pca_kmeans_handoff(tmp_path, capsys, monkeypatch):
     assert loaded.topics.topic_ids() == [-1, 0, 1]
     predicted, _ = loaded.transform(docs[:2], embeddings=embeddings[:2])
     assert len(predicted) == 2 and all(int(topic_id) in loaded.topics for topic_id in predicted)
+
+
+def test_cli_outlier_matching_uses_centered_cosine(tmp_path, monkeypatch, capsys):
+    """CLI outlier preview and apply share centered cosine and fall back to raw cosine for one topic."""
+    docs = [
+        *(f"alpha topic word {index}" for index in range(4)),
+        *(f"beta topic term {index}" for index in range(3)),
+        *(f"gamma topic item {index}" for index in range(2)),
+        "strong beta outlier",
+        "medium beta outlier",
+        "weak beta outlier",
+        "generic near-mean outlier",
+    ]
+    labels = np.array([0, 0, 0, 0, 1, 1, 1, 2, 2, -1, -1, -1, -1])
+    # Save as float64 to confirm preview and apply both match in float32 with identical counts
+    embeddings = np.array(
+        [
+            *([[10.0, -0.25, 0.25, 0.0]] * 4),
+            *([[10.0, 2.0, -0.125, 0.0]] * 3),
+            *([[10.0, -1.75, -0.125, 0.0]] * 2),
+            [10.0, 0.5, 0.0, 0.0],
+            [10.0, 0.5, 0.0, 0.5],
+            [10.0, 0.125, 0.0, 0.5],
+            [10.0, 0.0, 0.0, 0.5],
+        ],
+        dtype=np.float64,
+    )
+    docs_path = tmp_path / "docs.jsonl"
+    docs_path.write_text(
+        "".join(json.dumps({"text": text}) + "\n" for text in docs),
+        encoding="utf-8",
+    )
+    emb_path = tmp_path / "embeddings.npy"
+    np.save(emb_path, embeddings)
+
+    session_dir = tmp_path / ".bertopic"
+    topic_model = session.fit_topic_model(docs, embeddings.astype(np.float32), labels, 2, None)
+    save_model(topic_model, session_dir, None)
+    session.write_session(
+        session_dir,
+        {
+            "docs": str(docs_path.resolve()),
+            "text_col": "text",
+            "embedding_model": None,
+            "embeddings": str(emb_path.resolve()),
+            "nr_documents": len(docs),
+        },
+    )
+    monkeypatch.setenv("BERTOPIC_SESSION", str(session_dir))
+
+    preview = format_outlier_preview(topic_model, docs, embeddings, nr_samples=1)
+    assert preview[0].startswith("Outlier best-match centered cosine p10/p25/p50/p75/p90:")
+    thr_lines = [line for line in preview if line.startswith("  thr=")]
+    # Pick the p50 preview line and verify apply reassigns the exact same count to topic 1 (not topic 0)
+    match = re.match(r"  thr=([0-9.]+): reassign (\d+),", thr_lines[1])
+    assert match is not None
+    threshold, expected_count = float(match.group(1)), int(match.group(2))
+    assert expected_count == 2 and 0.3 < threshold < 0.7
+
+    assert _apply_plan(monkeypatch, {"outlier_threshold": threshold}) == 0
+    out = capsys.readouterr().out
+    assert f"reassigned {expected_count}, remain 2" in out
+    assert _read_saved(session_dir)["predictions"][-4:] == [1, 1, -1, -1]
+
+    # Deleting down to one non-outlier topic falls back to uncentered cosine in both preview and apply
+    assert _apply_plan(monkeypatch, {"delete": [1, 2]}) == 0
+    delete_out = capsys.readouterr().out
+    assert "Outlier best-match cosine p10/p25/p50/p75/p90:" in delete_out
+    assert "centered cosine" not in delete_out
+    assert _apply_plan(monkeypatch, {"outlier_threshold": 0.95}) == 0
+    assert "remain 0 (0.0%)" in capsys.readouterr().out
+    assert set(_read_saved(session_dir)["predictions"]) == {0}

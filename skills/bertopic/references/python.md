@@ -192,7 +192,7 @@ After saving, `bertopic show --aspect LLM`, `bertopic show <id>`, and `bertopic 
 
 ## Other outlier strategies
 
-The CLI uses `strategy="embeddings"`. For `c-tf-idf` or `distributions`, run `reduce_outliers` and `update_topics` in Python, then save back to `.bertopic/model`:
+The CLI matches outlier embeddings with centered cosine similarity when 2+ non-outlier topics exist (uncentered when 1 exists). For uncentered `strategy="embeddings"`, `c-tf-idf`, or `distributions`, run `reduce_outliers` and `update_topics` in Python, then save back to `.bertopic/model`:
 
 ```python
 new_topics = topic_model.reduce_outliers(docs, topic_model.topics_, strategy="c-tf-idf", threshold=0.1)

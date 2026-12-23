@@ -596,7 +596,8 @@ def apply(session_dir: Path, args: argparse.Namespace) -> int:
         1. `merge`: merge topic ID groups (keeping the first ID of each group).
         2. `split`: split topics into sub-topics with K-Means.
         3. `delete`: move topics to the outlier topic (`-1`).
-        4. `outlier_threshold`: match outliers above a cosine threshold.
+        4. `outlier_threshold`: match outliers above a centered cosine threshold
+           (uncentered when only one non-outlier topic exists).
         5. `update`: update stop words, `max_features`, or `top_n_words` (combined into
            one `update_topics` call with step 4 when both run).
         6. `labels`: set custom topic labels using pre-sort IDs.
@@ -655,7 +656,7 @@ def apply(session_dir: Path, args: argparse.Namespace) -> int:
         mutated = True
         step_lines.append(f"Deleted {deletes}; outliers now {fmt.count_outliers(topic_model.topics):,}.")
 
-    # 4. Match outliers against topic embeddings above the chosen cosine threshold
+    # 4. Match outliers against topic embeddings above the chosen centered cosine threshold
     pending_topics: list[int] | None = None
     if outlier_threshold is not None:
         predictions = topic_model.topics.predictions
@@ -663,12 +664,16 @@ def apply(session_dir: Path, args: argparse.Namespace) -> int:
         if not outlier_rows:
             step_lines.append("Outliers: 0 to reassign.")
         else:
-            new_predictions = topic_model.reduce_outliers(
-                docs, predictions, strategy="embeddings", threshold=outlier_threshold, embeddings=embeddings
-            )
-            nr_reassigned = sum(new_predictions[row_index] != -1 for row_index in outlier_rows)
-            if nr_reassigned > 0:
-                pending_topics = new_predictions
+            from bertopic.variations._outliers import match_outlier_embeddings
+
+            outlier_embeddings = np.asarray(embeddings[outlier_rows], dtype=np.float32)
+            best_topics, best_scores = match_outlier_embeddings(topic_model, outlier_embeddings, center=True)
+            matched_indices = np.flatnonzero((best_scores >= outlier_threshold) & (best_scores > 0))
+            if len(matched_indices) > 0:
+                pending_topics = list(predictions)
+                for index in matched_indices:
+                    pending_topics[outlier_rows[int(index)]] = best_topics[int(index)]
+            nr_reassigned = len(matched_indices)
             nr_remaining = len(outlier_rows) - nr_reassigned
             step_lines.append(
                 f"Outliers thr={outlier_threshold:g}: reassigned {nr_reassigned:,}, "
