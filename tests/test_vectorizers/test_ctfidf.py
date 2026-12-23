@@ -99,3 +99,16 @@ def test_ctfidf_custom_cv(model, documents, request):
     assert c_tf_idf.shape[1] == len(words)
 
     assert np.min(X) == 0
+
+
+def test_ctfidf_transform_does_not_mutate_input():
+    X = csr_matrix(np.array([[2.0, 1.0, 0.0], [0.0, 1.0, 3.0]]))
+    original = X.toarray().copy()
+
+    transformer = ClassTfidfTransformer(reduce_frequent_words=True).fit(X)
+    first = transformer.transform(X).toarray()
+
+    # The caller's count matrix must be untouched, and transforming it
+    # again must produce the same c-TF-IDF matrix.
+    assert np.allclose(X.toarray(), original)
+    assert np.allclose(transformer.transform(X).toarray(), first)
