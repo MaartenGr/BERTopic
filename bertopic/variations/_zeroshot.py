@@ -3,11 +3,10 @@ See: https://maartengr.github.io/BERTopic/getting_started/zeroshot/zeroshot.html
 """
 
 from collections import Counter
-import numpy as np
 from sklearn.metrics.pairwise import cosine_similarity
 from bertopic._topics import Topics
 from bertopic._corpus import Corpus
-from bertopic._utils import MyLogger
+from bertopic._utils import MyLogger, most_similar
 from bertopic.cluster import BaseCluster
 
 from typing import TYPE_CHECKING
@@ -46,9 +45,7 @@ def zeroshot_tm(
 
     # Similarity between document and zero-shot topic embeddings
     zeroshot_embeddings = topic_model.embedding_model.embed_words(topic_model.zeroshot_topic_list)
-    cosine_similarities = cosine_similarity(corpus.embeddings, zeroshot_embeddings)
-    assignment = np.argmax(cosine_similarities, 1)
-    assignment_vals = np.max(cosine_similarities, 1)
+    assignment, assignment_vals = most_similar(corpus.embeddings, zeroshot_embeddings)
     assigned_ids = [
         index for index, value in enumerate(assignment_vals) if value >= topic_model.zeroshot_min_similarity
     ]
@@ -127,7 +124,9 @@ def update_probabilities(
     # and the HDBSCAN model is removed
     if zeroshot_assignments is not None:
         topic_model.hdbscan_model = BaseCluster()
-        sim_matrix = cosine_similarity(corpus.embeddings, topic_model._topics.embeddings)
-        topic_model._topics.probabilities = (
-            sim_matrix if topic_model.calculate_probabilities else np.max(sim_matrix, axis=1)
-        )
+        topic_embeddings = topic_model._topics.embeddings
+        if topic_model.calculate_probabilities:
+            probabilities = cosine_similarity(corpus.embeddings, topic_embeddings)
+        else:
+            _, probabilities = most_similar(corpus.embeddings, topic_embeddings)
+        topic_model._topics.probabilities = probabilities

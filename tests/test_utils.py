@@ -1,15 +1,18 @@
 import pytest
 import logging
 import numpy as np
+import bertopic._utils
 from typing import List
 from bertopic._utils import (
     check_documents_type,
     check_embeddings_shape,
     MyLogger,
+    most_similar,
     select_topic_representation,
     get_unique_distances,
 )
 from scipy.sparse import csr_matrix
+from sklearn.metrics.pairwise import cosine_similarity
 
 
 def test_logger():
@@ -92,3 +95,43 @@ def test_select_topic_representation():
     repr_ = select_topic_representation(ctfidf_embeddings_sparse, None, output_ndarray=False)[0]
 
     assert isinstance(repr_, csr_matrix)
+
+
+@pytest.mark.parametrize("batch_size", [1, 4, 10, 100])
+@pytest.mark.parametrize("to_input", [np.float32, np.float64, csr_matrix])
+def test_most_similar_matches_full_similarity_matrix(batch_size, to_input):
+    rng = np.random.default_rng(42)
+    embeddings = to_input(rng.normal(size=(10, 5)))
+    reference_embeddings = to_input(rng.normal(size=(3, 5)))
+    sim_matrix = cosine_similarity(embeddings, reference_embeddings)
+
+    indices, similarities = most_similar(embeddings, reference_embeddings, batch_size=batch_size)
+
+    np.testing.assert_array_equal(indices, np.argmax(sim_matrix, axis=1))
+    np.testing.assert_allclose(similarities, np.max(sim_matrix, axis=1), rtol=1e-5)
+    assert similarities.dtype == sim_matrix.dtype
+
+
+def test_most_similar_ties_go_to_the_first_reference():
+    embeddings = np.array([[1.0, 0.0], [0.0, 1.0], [1.0, 0.0]])
+    reference_embeddings = np.array([[0.0, 1.0], [1.0, 0.0], [1.0, 0.0], [0.0, 1.0]])
+
+    indices, _ = most_similar(embeddings, reference_embeddings, batch_size=2)
+    np.testing.assert_array_equal(indices, [1, 0, 1])
+
+
+def test_most_similar_never_compares_more_than_one_batch(monkeypatch):
+    batches = []
+
+    def record_batch(X, Y):
+        batches.append(X.shape[0])
+        return cosine_similarity(X, Y)
+
+    monkeypatch.setattr(bertopic._utils, "cosine_similarity", record_batch)
+    most_similar(np.ones((2500, 2)), np.ones((3, 2)))
+    assert batches == [1000, 1000, 500]
+
+
+def test_most_similar_raises_on_empty_input():
+    with pytest.raises(ValueError, match="0 sample"):
+        most_similar(np.empty((0, 5)), np.ones((3, 5)))

@@ -5,6 +5,7 @@ import logging
 from collections.abc import Iterable
 from scipy.sparse import csr_matrix
 from scipy.spatial.distance import squareform
+from sklearn.metrics.pairwise import cosine_similarity
 from typing import Optional, Union, Tuple, Any
 
 
@@ -248,6 +249,36 @@ def select_topic_representation(
             repr_, ctfidf_used = embeddings, False
 
     return to_ndarray(repr_) if output_ndarray else repr_, ctfidf_used
+
+
+def most_similar(
+    embeddings: Union[np.ndarray, csr_matrix],
+    reference_embeddings: Union[np.ndarray, csr_matrix],
+    batch_size: int = 1000,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Find the most similar reference embedding for each embedding through cosine similarity.
+
+    The similarities are calculated in batches, so the full similarity matrix between, for example,
+    all documents and all topics is never kept in memory.
+
+    Arguments:
+        embeddings: The embeddings to find a match for, one per row
+        reference_embeddings: The embeddings to compare against, one per row
+        batch_size: The number of rows in `embeddings` to compare at a time
+
+    Returns:
+        indices: The row in `reference_embeddings` that is most similar to each embedding
+        similarities: The cosine similarity between each embedding and its most similar reference
+    """
+    indices, similarities = [], []
+
+    # Always run at least one batch, so that empty input raises the error of `cosine_similarity`
+    for start in range(0, max(embeddings.shape[0], 1), batch_size):
+        sim_matrix = cosine_similarity(embeddings[start : start + batch_size], reference_embeddings)
+        indices.append(np.argmax(sim_matrix, axis=1))
+        similarities.append(np.max(sim_matrix, axis=1))
+
+    return np.concatenate(indices), np.concatenate(similarities)
 
 
 class MockPlotlyModule:
