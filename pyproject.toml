@@ -111,6 +111,9 @@ Homepage = "https://github.com/MaartenGr/BERTopic"
 Issues = "https://github.com/MaartenGr/BERTopic/issues"
 Repository = "https://github.com/MaartenGr/BERTopic.git"
 
+[project.scripts]
+bertopic = "bertopic.cli:main"
+
 [tool.setuptools.packages.find]
 include = ["bertopic*"]
 exclude = ["tests"]

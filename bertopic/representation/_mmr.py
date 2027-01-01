@@ -2,6 +2,7 @@ import warnings
 import numpy as np
 from scipy.sparse import csr_matrix
 from sklearn.metrics.pairwise import cosine_similarity
+from bertopic.backend import BaseEmbedder
 from bertopic.representation._base import BaseRepresentation
 from bertopic._topics import Keywords
 from bertopic._corpus import Corpus
@@ -65,7 +66,7 @@ class MaximalMarginalRelevance(BaseRepresentation):
         Returns:
             updated_topics: Updated topic representations
         """
-        if topic_model.embedding_model is None:
+        if topic_model.embedding_model is None or type(topic_model.embedding_model) is BaseEmbedder:
             warnings.warn(
                 "MaximalMarginalRelevance can only be used if BERTopic was instantiated "
                 "with the `embedding_model` parameter."
